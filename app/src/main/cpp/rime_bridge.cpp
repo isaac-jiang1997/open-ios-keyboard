@@ -32,7 +32,8 @@ void ensure_jni_string_helpers(JNIEnv* env) {
 
 void append_candidate(std::vector<std::string>& candidates,
                       std::vector<std::string>& seen_text,
-                      const RimeCandidate& candidate) {
+                      const RimeCandidate& candidate,
+                      int raw_index) {
     if (!candidate.text) {
         return;
     }
@@ -46,6 +47,8 @@ void append_candidate(std::vector<std::string>& candidates,
     if (candidate.comment) {
         item.append(candidate.comment);
     }
+    item.push_back(kCandidateSeparator);
+    item.append(std::to_string(raw_index));
     candidates.emplace_back(std::move(item));
 }
 
@@ -117,15 +120,17 @@ std::vector<std::string> snapshot(const std::string& commit_text) {
             RimeCandidateListIterator iterator = {0};
             if (g_rime->candidate_list_begin(g_session, &iterator)) {
                 while (g_rime->candidate_list_next(&iterator)) {
-                    append_candidate(candidates, seen_text, iterator.candidate);
+                    append_candidate(candidates, seen_text, iterator.candidate, iterator.index);
                     if (candidates.size() >= 80) {
                         break;
                     }
                 }
                 g_rime->candidate_list_end(&iterator);
             }
+            int page_offset = context.menu.page_no * context.menu.page_size;
             for (int i = 0; i < context.menu.num_candidates; ++i) {
-                append_candidate(candidates, seen_text, context.menu.candidates[i]);
+                append_candidate(
+                        candidates, seen_text, context.menu.candidates[i], page_offset + i);
             }
             g_rime->free_context(&context);
         }

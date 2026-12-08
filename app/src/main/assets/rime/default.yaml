@@ -1,7 +1,7 @@
 # Rime default configuration for Open Phone Layout Keyboard.
 # Runtime data is copied into app-private storage; no network service is used.
 
-config_version: "2026-05-16"
+config_version: "2026-12-09"
 
 schema_list:
   - schema: openphone_pinyin

@@ -11,6 +11,7 @@
     <string name="custom_phrase_pinyin_hint">Pinyin, e.g. nihao</string>
     <string name="custom_phrase_text_hint">Phrase, e.g. 你好</string>
     <string name="add_phrase">Add phrase</string>
+    <string name="delete_phrase">Delete</string>
     <string name="clear_local_data">Clear local data</string>
     <string name="clear_local_data_confirm">This will delete custom phrases, local candidate frequencies, and Rime learning data stored on this device.</string>
     <string name="clear_local_data_confirm_action">Clear</string>

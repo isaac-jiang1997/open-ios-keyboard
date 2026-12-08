@@ -21,7 +21,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        userDictionaryStore = new UserDictionaryStore(this);
+        userDictionaryStore = UserDictionaryStore.getInstance(this);
 
         int padding = dp(24);
         LinearLayout root = new LinearLayout(this);
@@ -102,6 +102,8 @@ public final class MainActivity extends Activity {
 
         EditText pinyin = new EditText(this);
         pinyin.setSingleLine(true);
+        pinyin.setTextColor(getColor(R.color.onboarding_text));
+        pinyin.setHintTextColor(getColor(R.color.onboarding_subtle));
         pinyin.setHint(R.string.custom_phrase_pinyin_hint);
         root.addView(pinyin, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -109,6 +111,8 @@ public final class MainActivity extends Activity {
 
         EditText phrase = new EditText(this);
         phrase.setSingleLine(true);
+        phrase.setTextColor(getColor(R.color.onboarding_text));
+        phrase.setHintTextColor(getColor(R.color.onboarding_subtle));
         phrase.setHint(R.string.custom_phrase_text_hint);
         root.addView(phrase, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -149,6 +153,7 @@ public final class MainActivity extends Activity {
         refreshPhraseList();
 
         ScrollView scrollView = new ScrollView(this);
+        scrollView.setBackgroundColor(getColor(R.color.onboarding_bg));
         scrollView.addView(root);
         setContentView(scrollView);
     }
@@ -158,13 +163,35 @@ public final class MainActivity extends Activity {
             return;
         }
         phrasesList.removeAllViews();
-        for (String row : userDictionaryStore.describeCustomPhrases()) {
+        for (UserDictionaryStore.CustomPhraseEntry entry : userDictionaryStore.listCustomPhraseEntries()) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(4), 0, dp(4));
+
             TextView item = new TextView(this);
-            item.setText(row);
+            item.setText(entry.pinyin + " -> " + entry.phrase);
             item.setTextColor(getColor(R.color.onboarding_text));
             item.setTextSize(15);
-            item.setPadding(0, dp(4), 0, dp(4));
-            phrasesList.addView(item, new LinearLayout.LayoutParams(
+            row.addView(item, new LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f));
+
+            TextView delete = new TextView(this);
+            delete.setText(R.string.delete_phrase);
+            delete.setTextColor(getColor(R.color.onboarding_subtle));
+            delete.setTextSize(14);
+            delete.setPadding(dp(12), dp(6), dp(4), dp(6));
+            delete.setOnClickListener(v -> {
+                userDictionaryStore.removeCustomPhrase(entry.pinyin, entry.phrase);
+                refreshPhraseList();
+            });
+            row.addView(delete, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+
+            phrasesList.addView(row, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT));
         }
@@ -181,12 +208,18 @@ public final class MainActivity extends Activity {
 
     private void clearLocalData() {
         boolean prefsCleared = userDictionaryStore.clearAll();
-        boolean rimeCleared = RimeChineseInputEngine.clearUserData(this);
         refreshPhraseList();
-        int message = prefsCleared && rimeCleared
-                ? R.string.clear_local_data_done
-                : R.string.clear_local_data_failed;
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        PinyinEngine.rimeExecutor().execute(() -> {
+            boolean rimeCleared = RimeChineseInputEngine.clearUserData(getApplicationContext());
+            int message = prefsCleared && rimeCleared
+                    ? R.string.clear_local_data_done
+                    : R.string.clear_local_data_failed;
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    Toast.makeText(MainActivity.this, message, Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
     }
 
     private int dp(float value) {

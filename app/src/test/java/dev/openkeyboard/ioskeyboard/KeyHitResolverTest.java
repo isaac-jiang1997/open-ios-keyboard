@@ -111,4 +111,28 @@ class KeyHitResolverTest {
         assertEquals("2", KeyHitResolver.applyLetterCase("2", true));
         assertEquals("，", KeyHitResolver.applyLetterCase("，", true));
     }
+
+    @Test
+    void wysiwygReleaseFiresDownKeyWhenNeverLeftDownKey() {
+        assertEquals(0, KeyHitResolver.resolveReleaseWysiwyg(0, 0, 1, false, false));
+        assertEquals(2, KeyHitResolver.resolveReleaseWysiwyg(2, 2, 1, false, true));
+    }
+
+    @Test
+    void wysiwygReleaseFiresHighlightedNeighborAfterDeliberateSlide() {
+        assertEquals(1, KeyHitResolver.resolveReleaseWysiwyg(0, 1, 1, true, false));
+    }
+
+    @Test
+    void wysiwygReleaseCancelsWhenSlidingOffStickyFunctionKey() {
+        assertNull(KeyHitResolver.resolveReleaseWysiwyg(2, 1, 1, true, true));
+        assertEquals(2, KeyHitResolver.resolveReleaseWysiwyg(2, 2, 2, true, true));
+    }
+
+    @Test
+    void correctYLeavesBottomEdgeInsideKeyUnchanged() {
+        List<KeyHitResolver.KeyRef> keys = qwertyRow();
+        assertEquals(79f, KeyHitResolver.correctY(keys, 40, 79, 12), 0.01f);
+        assertEquals(68f, KeyHitResolver.correctY(keys, 40, 80, 12), 0.01f);
+    }
 }

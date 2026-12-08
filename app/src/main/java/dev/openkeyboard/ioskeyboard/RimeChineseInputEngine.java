@@ -14,18 +14,26 @@ import java.util.List;
 import java.util.Locale;
 
 final class RimeChineseInputEngine implements ChineseInputEngine {
-    private static final String ASSET_VERSION = "rime-assets-2026-08-17.1-trim-unused-dicts";
+    private static final String ASSET_VERSION = "rime-assets-2026-12-09.2-t9-hints";
     private static final String SCHEMA_PINYIN = "openphone_pinyin";
     private static final String SCHEMA_T9 = "openphone_t9";
     private static final int KEY_BACKSPACE = 0xff08;
+    private static final int KEY_APOSTROPHE = '\'';
+
+    private static volatile int engineEpoch = 0;
 
     private RimeNativeBridge.Snapshot snapshot = RimeNativeBridge.Snapshot.EMPTY;
     private ChineseKeyboardLayout layout = ChineseKeyboardLayout.NINE_KEY;
     private String activeSchema = "";
     private String pendingCommit = "";
     private boolean learningAllowed = true;
+    private final int createdEpoch;
     private final File sharedDir;
     private final File userDir;
+
+    static int currentEpoch() {
+        return engineEpoch;
+    }
 
     static RimeChineseInputEngine create(Context context) {
         if (!RimeNativeBridge.isLibraryLoaded()) {
@@ -42,6 +50,7 @@ final class RimeChineseInputEngine implements ChineseInputEngine {
         if (context == null) {
             return false;
         }
+        engineEpoch++;
         if (RimeNativeBridge.isLibraryLoaded()) {
             RimeNativeBridge.finalizeEngine();
         }
@@ -56,10 +65,15 @@ final class RimeChineseInputEngine implements ChineseInputEngine {
     }
 
     private RimeChineseInputEngine(Context context) throws IOException {
+        createdEpoch = engineEpoch;
         File baseDir = new File(context.getFilesDir(), "rime");
         sharedDir = new File(baseDir, "shared");
         userDir = new File(baseDir, "user");
-        installSharedAssets(context.getAssets(), sharedDir);
+        boolean assetsUpdated = installSharedAssets(context.getAssets(), sharedDir);
+        if (assetsUpdated) {
+            // Drop cached compiled binaries so updated schemas/dicts are redeployed cleanly.
+            deleteRecursively(new File(userDir, "build"));
+        }
         if (!userDir.exists() && !userDir.mkdirs()) {
             throw new IOException("Cannot create Rime user directory");
         }
@@ -69,19 +83,19 @@ final class RimeChineseInputEngine implements ChineseInputEngine {
         setLayout(layout);
     }
 
+    @Override
+    public boolean isReady() {
+        return createdEpoch == engineEpoch
+                && RimeNativeBridge.isLibraryLoaded()
+                && RimeNativeBridge.isInitialized();
+    }
+
     private boolean ensureAlive() {
-        if (!RimeNativeBridge.isLibraryLoaded()) {
-            return false;
-        }
-        if (RimeNativeBridge.isInitialized()) {
-            return true;
-        }
-        if (!RimeNativeBridge.initialize(sharedDir, userDir)) {
-            return false;
-        }
-        activeSchema = "";
-        setLayout(layout);
-        return true;
+        // Never synchronously initialize librime on the UI thread (full dictionary
+        // deployment can take many seconds and trigger ANR). If the engine was torn
+        // down (e.g. Clear Local Data), KeyboardImeService detects !isReady() and
+        // reloads asynchronously on the background executor.
+        return isReady();
     }
 
     @Override
@@ -154,6 +168,11 @@ final class RimeChineseInputEngine implements ChineseInputEngine {
     }
 
     @Override
+    public void appendSeparator() {
+        processKey(KEY_APOSTROPHE);
+    }
+
+    @Override
     public String consumePendingCommit() {
         String commit = pendingCommit;
         pendingCommit = "";
@@ -170,43 +189,60 @@ final class RimeChineseInputEngine implements ChineseInputEngine {
     }
 
     @Override
-    public String commitCandidate(String text) {
+    public SelectionResult selectCandidate(String text) {
         if (!ensureAlive()) {
             reset();
-            return text == null ? "" : text;
+            return new SelectionResult(text, false);
         }
-        int index = snapshot.candidates.indexOf(text);
-        if (index >= 0) {
+        int rawIndex = snapshot.rawIndexFor(text);
+        if (rawIndex >= 0) {
             if (!learningAllowed) {
                 reset();
-                return text == null ? "" : text;
+                return new SelectionResult(text, false);
             }
-            snapshot = RimeNativeBridge.selectCandidate(index);
+            snapshot = RimeNativeBridge.selectCandidate(rawIndex);
             String commit = snapshot.commit;
             pendingCommit = "";
-            return commit.isEmpty() ? text : commit;
+            if (!commit.isEmpty()) {
+                return new SelectionResult(commit, !snapshot.preedit.isEmpty());
+            }
+            if (!snapshot.preedit.isEmpty()) {
+                // Partial candidate selection: Rime confirmed the leading segment
+                // and still holds the remaining syllables in its composition.
+                return new SelectionResult("", true);
+            }
+            return new SelectionResult(text, false);
         }
+        // Candidate originated outside Rime (e.g. custom phrase or abbreviation table):
+        // clear Rime composition cleanly so no stale tokens leak into the next word.
         reset();
-        return text == null ? "" : text;
+        return new SelectionResult(text, false);
     }
 
     @Override
-    public String commitBestCandidateOrRaw() {
+    public SelectionResult selectBestCandidateOrRaw() {
         if (!ensureAlive()) {
-            return commitRaw();
+            return new SelectionResult(commitRaw(), false);
         }
         if (!snapshot.candidates.isEmpty()) {
             if (!learningAllowed) {
                 String text = snapshot.candidates.get(0);
                 reset();
-                return text;
+                return new SelectionResult(text, false);
             }
-            snapshot = RimeNativeBridge.selectCandidate(0);
+            int rawIndex = snapshot.rawIndexAt(0);
+            snapshot = RimeNativeBridge.selectCandidate(rawIndex >= 0 ? rawIndex : 0);
             String commit = snapshot.commit;
             pendingCommit = "";
-            return commit.isEmpty() ? commitRaw() : commit;
+            if (!commit.isEmpty()) {
+                return new SelectionResult(commit, !snapshot.preedit.isEmpty());
+            }
+            if (!snapshot.preedit.isEmpty()) {
+                return new SelectionResult("", true);
+            }
+            return new SelectionResult(commitRaw(), false);
         }
-        return commitRaw();
+        return new SelectionResult(commitRaw(), false);
     }
 
     @Override
@@ -239,12 +275,12 @@ final class RimeChineseInputEngine implements ChineseInputEngine {
         }
     }
 
-    private static void installSharedAssets(AssetManager assets, File sharedDir) throws IOException {
+    private static boolean installSharedAssets(AssetManager assets, File sharedDir) throws IOException {
         File versionFile = new File(sharedDir, ".openphone_version");
         if (versionFile.exists()) {
             String existing = readUtf8(versionFile);
             if (ASSET_VERSION.equals(existing.trim())) {
-                return;
+                return false;
             }
         }
         deleteRecursively(sharedDir);
@@ -253,6 +289,7 @@ final class RimeChineseInputEngine implements ChineseInputEngine {
         }
         copyAssetDirectory(assets, "rime", sharedDir);
         writeUtf8(versionFile, ASSET_VERSION);
+        return true;
     }
 
     private static void copyAssetDirectory(AssetManager assets, String assetPath, File targetDir)

@@ -30,16 +30,38 @@ final class PinyinEngine {
         return thread;
     });
 
+    private static final Executor RIME_LOAD_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "rime-load");
+        thread.setDaemon(true);
+        return thread;
+    });
+
     private static volatile PinyinEngine instance;
 
     private volatile Map<String, List<String>> dictionary = new HashMap<>();
     private volatile Map<String, List<String>> reversePinyin = new HashMap<>();
     private volatile Map<String, List<String>> rimeSingleSyllableCandidates = new HashMap<>();
-    private volatile Map<String, List<String>> abbreviationDictionary = new HashMap<>();
+    private volatile Map<String, List<AbbreviationEntry>> digitAbbreviationDictionary = new HashMap<>();
     private final UserDictionaryStore userDictionaryStore;
+
+    private static final class AbbreviationEntry {
+        final String text;
+        final String pinyin;
+        final int score;
+
+        AbbreviationEntry(String text, String pinyin, int score) {
+            this.text = text;
+            this.pinyin = pinyin;
+            this.score = score;
+        }
+    }
 
     static Executor loadExecutor() {
         return LOAD_EXECUTOR;
+    }
+
+    static Executor rimeExecutor() {
+        return RIME_LOAD_EXECUTOR;
     }
 
     static PinyinEngine getInstance(Context context) {
@@ -57,7 +79,7 @@ final class PinyinEngine {
     }
 
     private PinyinEngine(Context context) {
-        userDictionaryStore = new UserDictionaryStore(context);
+        userDictionaryStore = UserDictionaryStore.getInstance(context);
         final Context appContext = context.getApplicationContext();
         LOAD_EXECUTOR.execute(() -> {
             load(appContext);
@@ -163,6 +185,16 @@ final class PinyinEngine {
                 }
             }
         }
+        if (result.size() < MAX_CANDIDATES) {
+            for (Map.Entry<String, List<String>> entry : rimeSingleSyllableCandidates.entrySet()) {
+                if (nineKeySequenceFor(entry.getKey()).startsWith(digits)) {
+                    appendUnique(result, entry.getValue());
+                    if (result.size() >= MAX_CANDIDATES) {
+                        return result.subList(0, MAX_CANDIDATES);
+                    }
+                }
+            }
+        }
         return result;
     }
 
@@ -171,15 +203,13 @@ final class PinyinEngine {
         if (digits.isEmpty()) {
             return Collections.emptyList();
         }
-        List<String> result = new ArrayList<>();
-        for (String key : T9AbbreviationDecoder.abbreviationKeysForDigits(digits)) {
-            List<String> candidates = abbreviationDictionary.get(key);
-            if (candidates != null) {
-                appendUnique(result, candidates);
-            }
-            if (result.size() >= MAX_CANDIDATES) {
-                break;
-            }
+        List<AbbreviationEntry> entries = digitAbbreviationDictionary.get(digits);
+        if (entries == null || entries.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> result = new ArrayList<>(entries.size());
+        for (AbbreviationEntry entry : entries) {
+            result.add(entry.text);
         }
         if (personalized) {
             result = new ArrayList<>(prioritizeBySelectionFrequency(
@@ -197,6 +227,14 @@ final class PinyinEngine {
         if (candidate == null || candidate.isEmpty() || normalizedDigits.isEmpty()) {
             return "";
         }
+        List<AbbreviationEntry> entries = digitAbbreviationDictionary.get(normalizedDigits);
+        if (entries != null) {
+            for (AbbreviationEntry entry : entries) {
+                if (candidate.equals(entry.text)) {
+                    return entry.pinyin;
+                }
+            }
+        }
         List<String> direct = reversePinyin.get(candidate);
         if (direct == null) {
             return "";
@@ -209,6 +247,33 @@ final class PinyinEngine {
             }
         }
         return "";
+    }
+
+    List<String> customPhrasesFor(String rawPinyin) {
+        String normalized = normalize(rawPinyin);
+        if (normalized.isEmpty()) {
+            return Collections.emptyList();
+        }
+        String compact = normalized.replace("'", "");
+        List<String> exact = userDictionaryStore.customPhrasesFor(compact);
+        if (!exact.isEmpty() || compact.equals(normalized)) {
+            return exact;
+        }
+        return userDictionaryStore.customPhrasesFor(normalized);
+    }
+
+    List<String> customPhrasesForNineKey(String rawDigits) {
+        String digits = normalizeDigits(rawDigits);
+        if (digits.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> result = new ArrayList<>();
+        for (String pinyin : userDictionaryStore.customPinyinKeysStartingWith("")) {
+            if (nineKeySequenceFor(pinyin).equals(digits)) {
+                appendUnique(result, userDictionaryStore.customPhrasesFor(pinyin));
+            }
+        }
+        return result;
     }
 
     void recordSelection(String rawPinyin, String candidate) {
@@ -276,23 +341,31 @@ final class PinyinEngine {
     }
 
     List<String> prioritizeBySelectionFrequency(String rawPinyin, List<String> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            return Collections.emptyList();
+        }
         String pinyin = normalize(rawPinyin);
-        if (pinyin.isEmpty() || candidates == null || candidates.isEmpty()) {
-            return candidates == null
-                    ? Collections.emptyList()
-                    : Collections.unmodifiableList(new ArrayList<>(candidates));
+        if (pinyin.isEmpty() || !userDictionaryStore.hasSelectionHistory(pinyin)) {
+            return candidates;
         }
 
-        List<String> sorted = new ArrayList<>(candidates);
-        sorted.sort((a, b) -> {
-            int frequency = Integer.compare(
-                    userDictionaryStore.selectionCount(pinyin, b),
-                    userDictionaryStore.selectionCount(pinyin, a));
-            if (frequency != 0) {
-                return frequency;
+        // Precompute selection counts once per candidate instead of inside Comparator.
+        Map<String, Integer> scores = new HashMap<>(candidates.size() * 2);
+        boolean anyPositive = false;
+        for (String candidate : candidates) {
+            if (!scores.containsKey(candidate)) {
+                int count = userDictionaryStore.selectionCount(pinyin, candidate);
+                scores.put(candidate, count);
+                if (count > 0) {
+                    anyPositive = true;
+                }
             }
-            return 0;
-        });
+        }
+        if (!anyPositive) {
+            return candidates;
+        }
+        List<String> sorted = new ArrayList<>(candidates);
+        sorted.sort((a, b) -> Integer.compare(scores.getOrDefault(b, 0), scores.getOrDefault(a, 0)));
         return Collections.unmodifiableList(sorted);
     }
 
@@ -393,47 +466,7 @@ final class PinyinEngine {
         } catch (IOException ignored) {
         }
         rimeSingleSyllableCandidates = singles;
-        reversePinyin = mergeReverse(reversePinyin, reverse);
-    }
-
-    private void loadRimeAbbreviationLookup(Context context) {
-        Map<String, List<String>> abbrev = new HashMap<>();
-        Map<String, List<String>> reverse = new HashMap<>();
-        try (InputStream input = context.getAssets().open(ABBREVIATION_ASSET);
-             BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                parseAbbreviationIndexLine(line, abbrev, reverse);
-            }
-        } catch (IOException ignored) {
-        }
-        abbreviationDictionary = abbrev;
-        reversePinyin = mergeReverse(reversePinyin, reverse);
-    }
-
-    private static Map<String, List<String>> mergeReverse(
-            Map<String, List<String>> existing,
-            Map<String, List<String>> extra
-    ) {
-        if (extra.isEmpty()) {
-            return existing;
-        }
-        Map<String, List<String>> merged = new HashMap<>(existing);
-        for (Map.Entry<String, List<String>> entry : extra.entrySet()) {
-            List<String> current = merged.get(entry.getKey());
-            if (current == null) {
-                merged.put(entry.getKey(), entry.getValue());
-            } else {
-                List<String> combined = new ArrayList<>(current);
-                for (String value : entry.getValue()) {
-                    if (!combined.contains(value)) {
-                        combined.add(value);
-                    }
-                }
-                merged.put(entry.getKey(), combined);
-            }
-        }
-        return merged;
+        reversePinyin = reverse;
     }
 
     private void parseRimePinyinLine(
@@ -457,10 +490,25 @@ final class PinyinEngine {
         addReversePinyin(reverse, text, pinyin);
     }
 
+    private void loadRimeAbbreviationLookup(Context context) {
+        // Index directly by T9 digit sequence and keep top MAX_ABBREVIATION_CANDIDATES_PER_KEY
+        // by score: O(1) lookup, no 96-key truncation on 4-8 digit phrases, and ~10x less heap
+        // than retaining all 235k entries in reversePinyin.
+        Map<String, List<AbbreviationEntry>> byDigits = new HashMap<>();
+        try (InputStream input = context.getAssets().open(ABBREVIATION_ASSET);
+             BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                parseAbbreviationIndexLine(line, byDigits);
+            }
+        } catch (IOException ignored) {
+        }
+        digitAbbreviationDictionary = byDigits;
+    }
+
     private void parseAbbreviationIndexLine(
             String line,
-            Map<String, List<String>> abbrev,
-            Map<String, List<String>> reverse
+            Map<String, List<AbbreviationEntry>> byDigits
     ) {
         if (line.isEmpty() || line.charAt(0) == '#') {
             return;
@@ -478,15 +526,43 @@ final class PinyinEngine {
         if (!abbreviation.equals(abbreviationKeyForPinyinWithSpaces(pinyin))) {
             return;
         }
-        addReversePinyin(reverse, text, pinyin);
-        List<String> candidates = abbrev.get(abbreviation);
-        if (candidates == null) {
-            candidates = new ArrayList<>();
-            abbrev.put(abbreviation, candidates);
+        int score = 0;
+        if (parts.length >= 4) {
+            try {
+                score = Integer.parseInt(parts[3].trim());
+            } catch (NumberFormatException ignored) {
+            }
         }
-        if (candidates.size() < MAX_ABBREVIATION_CANDIDATES_PER_KEY
-                && !candidates.contains(text)) {
-            candidates.add(text);
+        String digitKey = T9AbbreviationDecoder.digitsForAbbreviation(abbreviation);
+        if (digitKey.isEmpty()) {
+            return;
+        }
+        List<AbbreviationEntry> entries = byDigits.get(digitKey);
+        if (entries == null) {
+            entries = new ArrayList<>(4);
+            byDigits.put(digitKey, entries);
+        }
+        // Reject quickly if list is full and this score cannot beat the tail.
+        if (entries.size() >= MAX_ABBREVIATION_CANDIDATES_PER_KEY
+                && score <= entries.get(entries.size() - 1).score) {
+            return;
+        }
+        for (int i = 0; i < entries.size(); i++) {
+            if (text.equals(entries.get(i).text)) {
+                if (score <= entries.get(i).score) {
+                    return;
+                }
+                entries.remove(i);
+                break;
+            }
+        }
+        int insertAt = entries.size();
+        while (insertAt > 0 && score > entries.get(insertAt - 1).score) {
+            insertAt--;
+        }
+        entries.add(insertAt, new AbbreviationEntry(text, pinyin, score));
+        if (entries.size() > MAX_ABBREVIATION_CANDIDATES_PER_KEY) {
+            entries.remove(entries.size() - 1);
         }
     }
 

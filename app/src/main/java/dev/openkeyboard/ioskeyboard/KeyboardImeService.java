@@ -1,11 +1,13 @@
 package dev.openkeyboard.ioskeyboard;
 
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
+import android.graphics.Color;
 import android.inputmethodservice.InputMethodService;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.content.SharedPreferences;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
@@ -24,8 +26,12 @@ import java.util.List;
 public final class KeyboardImeService extends InputMethodService
         implements IosKeyboardView.Listener, CandidateStripView.Listener,
         ExpandedCandidatePanelView.Listener, IosAccessoryBarView.Listener {
-    private static final int CANDIDATE_STRIP_HEIGHT_DP = 64;
+    private static final int CANDIDATE_STRIP_HEIGHT_DP = 58;
+    private static final int POPUP_OVERHANG_DP = 64;
     private static final long PUNCTUATION_CYCLE_TIMEOUT_MS = 900L;
+    private static final long COMPOSING_ACK_GRACE_MS = 400L;
+    private static final long COMPOSING_OUTSIDE_GRACE_MS = 300L;
+    private static final int MAX_T9_ANNOTATION_FALLBACKS = 8;
     private static final String PREFS_NAME = "keyboard_state";
     private static final String PREF_LANGUAGE = "language";
     private static final String PREF_CHINESE_LAYOUT = "chinese_layout";
@@ -36,18 +42,11 @@ public final class KeyboardImeService extends InputMethodService
             "。", "？", "！", "……", "~", "#", "：", "、", "“”"));
     private static final List<String> PUNCTUATION_PANEL_CANDIDATES = Collections.unmodifiableList(Arrays.asList(
             "。", "？", "！", "……", "~", "#", "：", "、", "“”",
-            "”", "\"", "()", "-", "—", "；",
-            "@", "*", "_", "～", "%", "&",
-            "·", "•", "/", "\\", "《》", "〈〉",
-            "「」", "『』", "〔〕", "【】", "[]", "{}",
-            "()", "<>", "+", "-", "×", "÷",
-            "=", "^", "¥", "$", "£", "€",
-            "℃", "℉", "，", "。", "：", "；",
-            "？", "！", "|", "丨", "←", "↑",
-            "→", "↓", "\"", "'", "…", "￥",
-            "$", "£", "+", "−", "/", "\\",
-            "=", "°", "*", "#", "@", "%",
-            "&", "_"));
+            "，", "；", "—", "…", "\"\"", "'",
+            "（）", "()", "《》", "〈〉", "「」", "『』", "〔〕", "【】", "[]", "{}", "<>",
+            "@", "*", "_", "～", "%", "&", "·", "•", "/", "\\", "|",
+            "+", "-", "×", "÷", "=", "^", "°", "℃", "℉",
+            "¥", "￥", "$", "£", "€", "←", "↑", "→", "↓"));
 
     private IosKeyboardView keyboardView;
     private CandidateStripView candidateStripView;
@@ -60,6 +59,7 @@ public final class KeyboardImeService extends InputMethodService
     private final StringBuilder t9CompositionTokens = new StringBuilder();
     private final StringBuilder t9SelectedText = new StringBuilder();
     private final StringBuilder t9SelectedPinyinHistory = new StringBuilder();
+    private final List<T9SelectionHistory.Segment> t9SelectionStack = new ArrayList<>();
     private T9PinyinDecoder.Result t9PinyinResult = T9PinyinDecoder.EMPTY;
     private String activePinyinText = "";
     private List<String> activeChineseCandidates = Collections.emptyList();
@@ -69,7 +69,7 @@ public final class KeyboardImeService extends InputMethodService
     private InputLanguage language = InputLanguage.CHINESE;
     private ChineseKeyboardLayout chineseKeyboardLayout = ChineseKeyboardLayout.NINE_KEY;
     private KeyboardMode keyboardMode = KeyboardMode.LETTERS;
-    private boolean shouldAutoShift = true;
+    private boolean shouldAutoShift = false;
     private boolean learningAllowed = true;
     private boolean punctuationPickerVisible;
     private boolean punctuationCycleActive;
@@ -80,15 +80,47 @@ public final class KeyboardImeService extends InputMethodService
     private EditorInputPolicy editorPolicy = EditorInputPolicy.from(null);
     private boolean suppressCandidates;
     private boolean handlingSelectionUpdate;
+    private boolean compositionAcknowledgedByEditor;
+    private long lastComposingMutationMs;
     private RimeChineseInputEngine pendingRime;
     private boolean rimeLoadStarted;
+    private int rimeLoadEpoch = -1;
+    private IosKeyboardTheme.Palette palette = IosKeyboardTheme.Palette.LIGHT;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     @Override
     public void onCreate() {
         super.onCreate();
+        palette = IosKeyboardTheme.Palette.of(this);
         restoreBaseInputMode();
         styleImeSystemBars();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyTheme();
+    }
+
+    @Override
+    public void onComputeInsets(Insets outInsets) {
+        super.onComputeInsets(outInsets);
+        int overhang = currentTopOverhangPx();
+        if (overhang > 0) {
+            outInsets.contentTopInsets += overhang;
+            outInsets.visibleTopInsets += overhang;
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE;
+        }
+    }
+
+    private int currentTopOverhangPx() {
+        if (candidateStripView == null || candidateStripView.getVisibility() != View.GONE) {
+            return 0;
+        }
+        if (keyboardMode == KeyboardMode.EMOJI || suppressCandidates) {
+            return 0;
+        }
+        return dp(POPUP_OVERHANG_DP);
     }
 
     @Override
@@ -146,6 +178,7 @@ public final class KeyboardImeService extends InputMethodService
                 int width = View.MeasureSpec.getSize(widthMeasureSpec);
                 int widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY);
                 int wrapHeightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+                int overhang = currentTopOverhangPx();
                 int candidateHeight = candidateStripView.getVisibility() == View.GONE
                         ? 0
                         : dp(CANDIDATE_STRIP_HEIGHT_DP);
@@ -158,7 +191,7 @@ public final class KeyboardImeService extends InputMethodService
                         View.MeasureSpec.makeMeasureSpec(candidateHeight, View.MeasureSpec.EXACTLY));
                 expandedCandidatePanelView.measure(widthSpec,
                         View.MeasureSpec.makeMeasureSpec(panelHeight, View.MeasureSpec.EXACTLY));
-                int desiredHeight = column.getMeasuredHeight() + candidateHeight + panelHeight;
+                int desiredHeight = overhang + column.getMeasuredHeight() + candidateHeight + panelHeight;
                 int maxHeight = View.MeasureSpec.getSize(heightMeasureSpec);
                 if (maxHeight > 0) {
                     desiredHeight = Math.min(desiredHeight, maxHeight);
@@ -173,16 +206,22 @@ public final class KeyboardImeService extends InputMethodService
             protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
                 int width = right - left;
                 int height = bottom - top;
+                int overhang = currentTopOverhangPx();
                 int columnHeight = column.getMeasuredHeight();
                 int candidateHeight = candidateStripView.getMeasuredHeight();
                 int panelHeight = expandedCandidatePanelView.getMeasuredHeight();
-                candidateStripView.layout(0, 0, width, candidateHeight);
-                expandedCandidatePanelView.layout(0, candidateHeight, width, candidateHeight + panelHeight);
-                int columnTop = Math.max(candidateHeight + panelHeight, height - columnHeight);
+                candidateStripView.layout(0, overhang, width, overhang + candidateHeight);
+                expandedCandidatePanelView.layout(
+                        0,
+                        overhang + candidateHeight,
+                        width,
+                        overhang + candidateHeight + panelHeight);
+                int columnTop = Math.max(overhang + candidateHeight + panelHeight, height - columnHeight);
                 column.layout(0, columnTop, width, columnTop + columnHeight);
                 keyPopupView.layout(0, 0, width, height);
             }
         };
+        root.setBackgroundColor(Color.TRANSPARENT);
         root.setClipChildren(false);
         root.addView(candidateStripView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -196,6 +235,7 @@ public final class KeyboardImeService extends InputMethodService
         root.addView(keyPopupView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+        applyTheme();
         updateReturnKeyAppearance(getCurrentInputEditorInfo());
         updateCandidates();
         return root;
@@ -204,12 +244,13 @@ public final class KeyboardImeService extends InputMethodService
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
         super.onStartInput(attribute, restarting);
-        styleImeSystemBars();
+        applyTheme();
+        ensureChineseEngineAlive();
         if (!restarting) {
             finishAndResetComposition();
         }
         applyEditorPolicy(attribute);
-        shouldAutoShift = language == InputLanguage.ENGLISH;
+        refreshAutoShiftFromContext(getCurrentInputConnection(), attribute);
         if (keyboardView != null) {
             if (editorPolicy.forceNumberPad) {
                 setKeyboardMode(KeyboardMode.NUMBERS);
@@ -228,8 +269,10 @@ public final class KeyboardImeService extends InputMethodService
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
-        styleImeSystemBars();
+        applyTheme();
+        ensureChineseEngineAlive();
         resetTransientKeyboardMode();
+        refreshAutoShiftFromContext(getCurrentInputConnection(), info);
         updateReturnKeyAppearance(info);
         updateCandidates();
     }
@@ -299,18 +342,42 @@ public final class KeyboardImeService extends InputMethodService
         if (handlingSelectionUpdate || !hasActiveComposition()) {
             return;
         }
+        long elapsedSinceMutation = SystemClock.uptimeMillis() - lastComposingMutationMs;
         if (candidatesStart < 0) {
+            // Host editors (WeChat, Chrome, WebViews, custom EditTexts) frequently emit
+            // transient (-1, -1) selection callbacks while rapid setComposingText() calls
+            // are in flight — both on the first keystroke and mid-word as T9 preedit text
+            // changes length. Only reset when the user selects a range or after our own
+            // composing updates have settled.
+            if (newSelStart == newSelEnd && elapsedSinceMutation < COMPOSING_ACK_GRACE_MS) {
+                return;
+            }
             handlingSelectionUpdate = true;
             resetCompositionState();
             handlingSelectionUpdate = false;
             updateCandidates();
             return;
         }
-        boolean cursorOutside = newSelStart < candidatesStart
-                || newSelStart > candidatesEnd
-                || newSelEnd < candidatesStart
-                || newSelEnd > candidatesEnd;
-        if (cursorOutside || newSelStart != newSelEnd) {
+        compositionAcknowledgedByEditor = true;
+        if (newSelStart != newSelEnd) {
+            handlingSelectionUpdate = true;
+            InputConnection ic = getCurrentInputConnection();
+            if (ic != null) {
+                ic.finishComposingText();
+            }
+            resetCompositionState();
+            handlingSelectionUpdate = false;
+            updateCandidates();
+            return;
+        }
+        boolean cursorBeforeComposing = newSelStart < candidatesStart;
+        boolean cursorAfterComposing = newSelStart > candidatesEnd;
+        // During rapid 9-key typing, an async callback can briefly report a stale
+        // candidatesEnd smaller than newSelStart when composing text just grew.
+        if (cursorAfterComposing && elapsedSinceMutation < COMPOSING_OUTSIDE_GRACE_MS) {
+            return;
+        }
+        if (cursorBeforeComposing || cursorAfterComposing) {
             handlingSelectionUpdate = true;
             InputConnection ic = getCurrentInputConnection();
             if (ic != null) {
@@ -339,11 +406,11 @@ public final class KeyboardImeService extends InputMethodService
         String normalized = locale.toLowerCase(java.util.Locale.US);
         if (normalized.startsWith("en")) {
             language = InputLanguage.ENGLISH;
-            chineseKeyboardLayout = ChineseKeyboardLayout.QWERTY;
         } else if (normalized.startsWith("zh")) {
             language = InputLanguage.CHINESE;
         }
         saveBaseInputMode();
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
         if (keyboardView != null) {
             resetTransientKeyboardMode();
             updateReturnKeyAppearance(getCurrentInputEditorInfo());
@@ -355,7 +422,9 @@ public final class KeyboardImeService extends InputMethodService
     public void onFinishInputView(boolean finishingInput) {
         super.onFinishInputView(finishingInput);
         resetTransientKeyboardMode();
-        if (keyPopupView != null) {
+        if (keyboardView != null) {
+            keyboardView.dismissPopup();
+        } else if (keyPopupView != null) {
             keyPopupView.hide();
         }
     }
@@ -364,7 +433,9 @@ public final class KeyboardImeService extends InputMethodService
     public void onWindowHidden() {
         super.onWindowHidden();
         resetTransientKeyboardMode();
-        if (keyPopupView != null) {
+        if (keyboardView != null) {
+            keyboardView.dismissPopup();
+        } else if (keyPopupView != null) {
             keyPopupView.hide();
         }
     }
@@ -452,16 +523,33 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     @Override
+    public void onMoveCursor(int delta) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || delta == 0) {
+            return;
+        }
+        int steps = Math.min(8, Math.abs(delta));
+        int keyCode = delta > 0 ? KeyEvent.KEYCODE_DPAD_RIGHT : KeyEvent.KEYCODE_DPAD_LEFT;
+        for (int i = 0; i < steps; i++) {
+            sendSoftKey(ic, keyCode);
+        }
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+    }
+
+    @Override
     public void onBackspace() {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) {
             return;
         }
+        ensureChineseEngineAlive();
         if (isChineseNineKeyComposing()) {
             if (t9CompositionTokens.length() > 0) {
-                boolean removedDigit = removeLastT9Token();
-                if (removedDigit && chineseInputEngine != null && chineseInputEngine.hasComposition()) {
-                    chineseInputEngine.backspace();
+                int removedCount = removeLastT9Token();
+                for (int i = 0; i < removedCount; i++) {
+                    if (chineseInputEngine != null && chineseInputEngine.hasComposition()) {
+                        chineseInputEngine.backspace();
+                    }
                 }
             } else {
                 restoreLastT9SelectedSyllable();
@@ -482,7 +570,7 @@ public final class KeyboardImeService extends InputMethodService
         } else {
             deleteOneCodePoint(ic);
         }
-        refreshAutoShiftFromContext(ic);
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
         updateCandidates();
     }
 
@@ -536,6 +624,7 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     private void handleCharacter(InputConnection ic, String output) {
+        ensureChineseEngineAlive();
         if (punctuationPickerVisible && PUNCTUATION_CANDIDATES.contains(output)) {
             commitPunctuationCandidate(ic, output);
             return;
@@ -545,6 +634,7 @@ public final class KeyboardImeService extends InputMethodService
                 && chineseKeyboardLayout == ChineseKeyboardLayout.NINE_KEY
                 && keyboardMode == KeyboardMode.LETTERS
                 && isNineKeyPinyinDigit(output)) {
+            markComposingMutation(!hasActiveComposition());
             clearSelectedT9Pinyin();
             if (chineseInputEngine != null) {
                 chineseInputEngine.setLayout(chineseKeyboardLayout);
@@ -563,7 +653,21 @@ public final class KeyboardImeService extends InputMethodService
             ic.commitText("，", 1);
             return;
         }
-        if (language == InputLanguage.CHINESE && isAsciiLetter(output)) {
+        if (language == InputLanguage.CHINESE
+                && keyboardMode == KeyboardMode.LETTERS
+                && isAsciiLetter(output)) {
+            char c = output.charAt(0);
+            // In Chinese 26-key mode, uppercase letters (Shift / Shift-chord / Caps Lock)
+            // commit Latin uppercase directly, matching iOS mixed Chinese-English typing.
+            if (chineseKeyboardLayout == ChineseKeyboardLayout.QWERTY && c >= 'A' && c <= 'Z') {
+                if (hasActiveComposition()) {
+                    commitPendingComposition(ic);
+                }
+                ic.commitText(output, 1);
+                keyboardView.consumeLetterShift();
+                return;
+            }
+            markComposingMutation(!hasActiveComposition());
             if (chineseInputEngine != null) {
                 chineseInputEngine.setLayout(chineseKeyboardLayout);
                 chineseInputEngine.appendAsciiLetter(output);
@@ -572,10 +676,12 @@ public final class KeyboardImeService extends InputMethodService
             syncComposition(ic);
             return;
         }
-        commitPendingComposition(ic);
+        if (hasActiveComposition()) {
+            commitPendingComposition(ic);
+        }
         ic.commitText(output, 1);
-        updateAutoShiftAfterText(output);
         keyboardView.consumeLetterShift();
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
     }
 
     private void handleReturn(InputConnection ic) {
@@ -588,8 +694,7 @@ public final class KeyboardImeService extends InputMethodService
         } else {
             sendSoftKey(ic, KeyEvent.KEYCODE_ENTER);
         }
-        shouldAutoShift = language == InputLanguage.ENGLISH;
-        keyboardView.setAutoShift(shouldAutoShift);
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
     }
 
     private void handleSpace(InputConnection ic) {
@@ -601,14 +706,14 @@ public final class KeyboardImeService extends InputMethodService
         if (language == InputLanguage.ENGLISH
                 && !suppressCandidates
                 && shouldInsertDoubleSpacePeriod(before)) {
+            ic.beginBatchEdit();
             deleteOneCodePoint(ic);
             ic.commitText(". ", 1);
-            shouldAutoShift = true;
+            ic.endBatchEdit();
         } else {
             ic.commitText(" ", 1);
-            shouldAutoShift = false;
         }
-        keyboardView.setAutoShift(shouldAutoShift);
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
     }
 
     private void handleSeparator(InputConnection ic) {
@@ -620,7 +725,11 @@ public final class KeyboardImeService extends InputMethodService
                 || t9CompositionTokens.charAt(t9CompositionTokens.length() - 1) == '\'') {
             return;
         }
+        markComposingMutation(false);
         t9CompositionTokens.append('\'');
+        if (chineseInputEngine != null) {
+            chineseInputEngine.appendSeparator();
+        }
         syncComposition(ic);
     }
 
@@ -633,11 +742,12 @@ public final class KeyboardImeService extends InputMethodService
         hideCandidatePanel();
         language = language == InputLanguage.CHINESE ? InputLanguage.ENGLISH : InputLanguage.CHINESE;
         saveBaseInputMode();
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
         if (keyboardView != null) {
             setKeyboardMode(KeyboardMode.LETTERS);
             keyboardView.setLanguage(language);
             keyboardView.setChineseKeyboardLayout(chineseKeyboardLayout);
-            keyboardView.setAutoShift(language == InputLanguage.ENGLISH && shouldAutoShift);
+            keyboardView.setAutoShift(shouldAutoShift);
             updateReturnKeyAppearance(getCurrentInputEditorInfo());
         }
         updateCandidates();
@@ -650,16 +760,17 @@ public final class KeyboardImeService extends InputMethodService
         commitPendingComposition(ic);
         hidePunctuationPicker();
         hideCandidatePanel();
+        // Complete 3-state cycle: Chinese 9-key -> Chinese 26-key -> English -> Chinese 9-key.
         if (language == InputLanguage.CHINESE && chineseKeyboardLayout == ChineseKeyboardLayout.NINE_KEY) {
-            language = InputLanguage.ENGLISH;
             chineseKeyboardLayout = ChineseKeyboardLayout.QWERTY;
         } else if (language == InputLanguage.CHINESE) {
-            chineseKeyboardLayout = ChineseKeyboardLayout.NINE_KEY;
+            language = InputLanguage.ENGLISH;
         } else {
             language = InputLanguage.CHINESE;
             chineseKeyboardLayout = ChineseKeyboardLayout.NINE_KEY;
         }
         saveBaseInputMode();
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
         if (chineseInputEngine != null) {
             chineseInputEngine.setLayout(chineseKeyboardLayout);
         }
@@ -667,7 +778,7 @@ public final class KeyboardImeService extends InputMethodService
             setKeyboardMode(KeyboardMode.LETTERS);
             keyboardView.setLanguage(language);
             keyboardView.setChineseKeyboardLayout(chineseKeyboardLayout);
-            keyboardView.setAutoShift(language == InputLanguage.ENGLISH && shouldAutoShift);
+            keyboardView.setAutoShift(shouldAutoShift);
             updateReturnKeyAppearance(getCurrentInputEditorInfo());
         }
         updateCandidates();
@@ -720,31 +831,47 @@ public final class KeyboardImeService extends InputMethodService
         }
         if (isChineseNineKeyComposing()) {
             if (activeChineseCandidates.isEmpty()) {
-                ic.finishComposingText();
-                String raw = chineseInputEngine.commitBestCandidateOrRaw();
-                if (raw.isEmpty()) {
-                    updateCandidates();
-                    return false;
+                ChineseInputEngine.SelectionResult result = chineseInputEngine.selectBestCandidateOrRaw();
+                if (!result.committedText.isEmpty()) {
+                    String committed = t9SelectedText.length() > 0
+                            ? t9SelectedText + result.committedText
+                            : result.committedText;
+                    ic.commitText(committed, 1);
+                    if (chineseInputEngine.hasComposition()) {
+                        chineseInputEngine.reset();
+                    }
+                    finishCommittedChineseText();
+                    return true;
                 }
-                ic.commitText(raw, 1);
-                finishCommittedChineseText();
-                return true;
+                if (result.hasRemainingComposition) {
+                    syncComposition(ic);
+                    return true;
+                }
+                updateCandidates();
+                return false;
             }
             commitCandidate(ic, activeChineseCandidates.get(0));
             return true;
         }
 
-        ic.finishComposingText();
         List<String> candidates = currentCandidates();
         if (candidates.isEmpty()) {
-            String raw = chineseInputEngine.commitBestCandidateOrRaw();
-            if (raw.isEmpty()) {
-                updateCandidates();
-                return false;
+            ChineseInputEngine.SelectionResult result = chineseInputEngine.selectBestCandidateOrRaw();
+            if (!result.committedText.isEmpty()) {
+                ic.commitText(result.committedText, 1);
+                if (result.hasRemainingComposition) {
+                    syncComposition(ic);
+                } else {
+                    finishCommittedChineseText();
+                }
+                return true;
             }
-            ic.commitText(raw, 1);
-            finishCommittedChineseText();
-            return true;
+            if (result.hasRemainingComposition) {
+                syncComposition(ic);
+                return true;
+            }
+            updateCandidates();
+            return false;
         }
         commitCandidate(ic, candidates.get(0));
         return true;
@@ -752,18 +879,57 @@ public final class KeyboardImeService extends InputMethodService
 
     private void commitPendingComposition(InputConnection ic) {
         if (isChineseNineKeyComposing()) {
-            commitFirstCandidate(ic);
+            if (t9CompositionTokens.length() == 0 && t9SelectedText.length() > 0) {
+                ic.commitText(t9SelectedText.toString(), 1);
+                finishCommittedChineseText();
+                return;
+            }
+            String best = activeChineseCandidates.isEmpty()
+                    ? (chineseInputEngine == null ? "" : chineseInputEngine.commitRaw())
+                    : activeChineseCandidates.get(0);
+            if (chineseInputEngine != null) {
+                chineseInputEngine.reset();
+            }
+            String committed = t9SelectedText.length() > 0 ? t9SelectedText + best : best;
+            if (!committed.isEmpty()) {
+                ic.commitText(committed, 1);
+            } else {
+                ic.finishComposingText();
+            }
+            finishCommittedChineseText();
             return;
         }
         if (chineseInputEngine == null || !chineseInputEngine.hasComposition()) {
             return;
         }
-        ic.finishComposingText();
+        List<String> candidates = currentCandidates();
+        if (!candidates.isEmpty()) {
+            ChineseInputEngine.SelectionResult result = chineseInputEngine.selectCandidate(candidates.get(0));
+            StringBuilder committed = new StringBuilder();
+            if (!result.committedText.isEmpty()) {
+                committed.append(result.committedText);
+            }
+            if (result.hasRemainingComposition || chineseInputEngine.hasComposition()) {
+                String rest = chineseInputEngine.commitRaw();
+                if (!rest.isEmpty()) {
+                    committed.append(rest);
+                }
+            }
+            if (committed.length() > 0) {
+                ic.commitText(committed.toString(), 1);
+            } else {
+                ic.finishComposingText();
+            }
+            finishCommittedChineseText();
+            return;
+        }
         String raw = chineseInputEngine.commitRaw();
         if (!raw.isEmpty()) {
             ic.commitText(raw, 1);
+        } else {
+            ic.finishComposingText();
         }
-        updateCandidates();
+        finishCommittedChineseText();
     }
 
     private void commitPendingEngineText(InputConnection ic) {
@@ -772,9 +938,7 @@ public final class KeyboardImeService extends InputMethodService
         }
         String text = chineseInputEngine.consumePendingCommit();
         if (text != null && !text.isEmpty()) {
-            ic.finishComposingText();
             ic.commitText(text, 1);
-            clearT9State();
             finishCommittedChineseText();
         }
     }
@@ -784,26 +948,79 @@ public final class KeyboardImeService extends InputMethodService
         String learningContext = language == InputLanguage.CHINESE
                 ? currentChineseLearningContext()
                 : "";
-        if (!t9Composing) {
-            ic.finishComposingText();
+        int t9DigitsBefore = t9Composing
+                ? T9SelectionHistory.countDigits(t9CompositionTokens.toString())
+                : 0;
+
+        ChineseInputEngine.SelectionResult result = chineseInputEngine == null
+                ? new ChineseInputEngine.SelectionResult(text, false)
+                : chineseInputEngine.selectCandidate(text);
+
+        if (result.committedText.isEmpty() && result.hasRemainingComposition) {
+            if (t9Composing) {
+                handleT9PartialRimeSelection(ic, text, t9DigitsBefore);
+            } else {
+                // 26-key multi-segment selection: Rime confirmed the leading segment
+                // and still holds the remaining syllables in its composition.
+                markComposingMutation(false);
+                syncComposition(ic);
+            }
+            return;
         }
-        String committed = chineseInputEngine == null
-                ? text
-                : chineseInputEngine.commitCandidate(text);
-        if (committed != null && !committed.isEmpty() && language == InputLanguage.CHINESE) {
+
+        String committed = result.committedText;
+        if (!committed.isEmpty() && language == InputLanguage.CHINESE) {
             String learnedCandidate = t9Composing && t9SelectedText.length() > 0
-                    ? t9SelectedText + text
-                    : text;
+                    ? t9SelectedText + committed
+                    : committed;
             if (!learningContext.isEmpty()) {
                 recordChineseCandidateSelection(learningContext, learnedCandidate);
             }
         }
-        if (committed != null && !committed.isEmpty()) {
+        if (!committed.isEmpty()) {
             if (t9Composing && t9SelectedText.length() > 0) {
                 committed = t9SelectedText + committed;
             }
             ic.commitText(committed, 1);
         }
+        if (t9Composing && chineseInputEngine != null && chineseInputEngine.hasComposition()) {
+            chineseInputEngine.reset();
+        }
+        if (!t9Composing && result.hasRemainingComposition) {
+            markComposingMutation(true);
+            syncComposition(ic);
+        } else {
+            finishCommittedChineseText();
+        }
+    }
+
+    private void handleT9PartialRimeSelection(InputConnection ic, String text, int t9DigitsBefore) {
+        int remainingDigits = chineseInputEngine == null
+                ? 0
+                : T9SelectionHistory.countDigits(chineseInputEngine.preedit());
+        int consumedDigits = t9DigitsBefore - remainingDigits;
+        if (consumedDigits > 0 && consumedDigits < t9DigitsBefore) {
+            String consumedRawTokens = consumeLeadingT9Tokens(consumedDigits);
+            String segmentPinyin = localPinyinEngine == null
+                    ? ""
+                    : localPinyinEngine.pinyinForCandidateMatchingDigits(text, consumedRawTokens);
+            if (!segmentPinyin.isEmpty()) {
+                appendT9SelectedPinyinHistory(segmentPinyin);
+            }
+            t9SelectionStack.add(new T9SelectionHistory.Segment(text, segmentPinyin, consumedRawTokens));
+            t9SelectedText.append(text);
+            clearSelectedT9Pinyin();
+            rebuildChineseEngineForRemainingT9();
+            markComposingMutation(false);
+            syncComposition(ic);
+            return;
+        }
+        // Fallback if Rime didn't report a clean partial digit delta: commit full text and reset.
+        String committed = t9SelectedText.length() > 0 ? t9SelectedText + text : text;
+        if (chineseInputEngine != null) {
+            chineseInputEngine.reset();
+        }
+        ic.commitText(committed, 1);
         finishCommittedChineseText();
     }
 
@@ -814,9 +1031,10 @@ public final class KeyboardImeService extends InputMethodService
         if (learningAllowed && localPinyinEngine != null) {
             localPinyinEngine.recordSelection(selectedT9Pinyin, text);
         }
+        String consumedRawTokens = consumeLeadingT9Tokens(selectedT9PinyinDigitLength);
         appendT9SelectedPinyinHistory(selectedT9Pinyin);
+        t9SelectionStack.add(new T9SelectionHistory.Segment(text, selectedT9Pinyin, consumedRawTokens));
         t9SelectedText.append(text);
-        removeLeadingT9Tokens(selectedT9PinyinDigitLength);
         clearSelectedT9Pinyin();
         rebuildChineseEngineForRemainingT9();
 
@@ -825,11 +1043,13 @@ public final class KeyboardImeService extends InputMethodService
             finishCommittedChineseText();
             return;
         }
+        markComposingMutation(false);
         syncComposition(ic);
     }
 
     private void finishCommittedChineseText() {
         shouldAutoShift = false;
+        compositionAcknowledgedByEditor = false;
         clearT9State();
         if (keyboardView != null) {
             keyboardView.setAutoShift(false);
@@ -844,6 +1064,7 @@ public final class KeyboardImeService extends InputMethodService
                 t9PinyinResult = T9PinyinDecoder.EMPTY;
                 activeChineseCandidates = Collections.emptyList();
                 activeChineseCandidateAnnotations = Collections.emptyList();
+                compositionAcknowledgedByEditor = false;
                 ic.setComposingText("", 1);
                 ic.finishComposingText();
             } else if (t9CompositionTokens.length() == 0) {
@@ -851,17 +1072,22 @@ public final class KeyboardImeService extends InputMethodService
                 t9PinyinResult = T9PinyinDecoder.EMPTY;
                 activeChineseCandidates = Collections.emptyList();
                 activeChineseCandidateAnnotations = Collections.emptyList();
+                lastComposingMutationMs = SystemClock.uptimeMillis();
                 ic.setComposingText(t9ComposingDisplayText(), 1);
             } else {
                 recalculateT9State();
+                lastComposingMutationMs = SystemClock.uptimeMillis();
                 ic.setComposingText(t9ComposingDisplayText(), 1);
             }
             updateCandidates();
             return;
         }
         if (chineseInputEngine == null || !chineseInputEngine.hasComposition()) {
+            compositionAcknowledgedByEditor = false;
+            ic.setComposingText("", 1);
             ic.finishComposingText();
         } else {
+            lastComposingMutationMs = SystemClock.uptimeMillis();
             ic.setComposingText(chineseInputEngine.preedit(), 1);
         }
         updateCandidates();
@@ -883,7 +1109,23 @@ public final class KeyboardImeService extends InputMethodService
         if (context.isEmpty()) {
             return candidates;
         }
-        return localPinyinEngine.prioritizeBySelectionFrequency(context, candidates);
+        List<String> customPhrases = localPinyinEngine.customPhrasesFor(context);
+        List<String> prioritized = localPinyinEngine.prioritizeBySelectionFrequency(context, candidates);
+        if (customPhrases.isEmpty()) {
+            return prioritized;
+        }
+        List<String> merged = new ArrayList<>(customPhrases.size() + prioritized.size());
+        for (String phrase : customPhrases) {
+            if (!merged.contains(phrase)) {
+                merged.add(phrase);
+            }
+        }
+        for (String candidate : prioritized) {
+            if (!merged.contains(candidate)) {
+                merged.add(candidate);
+            }
+        }
+        return Collections.unmodifiableList(merged);
     }
 
     private void setKeyboardMode(KeyboardMode mode) {
@@ -976,35 +1218,23 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     private int keyboardAreaHeight(int width) {
+        if (keyboardView != null) {
+            return keyboardView.desiredKeyboardHeightForWidth(width);
+        }
         float referenceHeight = 662f;
         if (keyboardMode == KeyboardMode.EMOJI) {
             referenceHeight = 980f;
         } else if (language == InputLanguage.CHINESE && chineseKeyboardLayout == ChineseKeyboardLayout.NINE_KEY) {
             referenceHeight = 660f;
-        } else if (keyboardMode == KeyboardMode.NUMBERS
-                || keyboardMode == KeyboardMode.SYMBOLS
-                || keyboardMode == KeyboardMode.SYMBOLS_MORE) {
-            referenceHeight = 662f;
         }
         return Math.max(dp(196), (int) (width * referenceHeight / IosKeyboardTheme.REFERENCE_WIDTH + 0.5f));
     }
 
     private boolean shouldReserveCandidateStrip() {
+        // Always reserve the candidate strip in Chinese (both 9-key and 26-key) so
+        // the keyboard never jumps vertically when typing starts/ends.
         return punctuationPickerVisible
-                || (language == InputLanguage.CHINESE
-                && chineseKeyboardLayout == ChineseKeyboardLayout.NINE_KEY)
-                || (language == InputLanguage.CHINESE
-                && chineseInputEngine != null
-                && chineseInputEngine.hasComposition());
-    }
-
-    private void showPunctuationPicker(InputConnection ic) {
-        if (chineseInputEngine != null && chineseInputEngine.hasComposition()) {
-            commitFirstCandidate(ic);
-        }
-        hideCandidatePanel();
-        punctuationPickerVisible = true;
-        updateCandidates();
+                || (language == InputLanguage.CHINESE && keyboardMode != KeyboardMode.EMOJI);
     }
 
     private void hidePunctuationPicker() {
@@ -1014,9 +1244,11 @@ public final class KeyboardImeService extends InputMethodService
 
     private void commitPunctuationCandidate(InputConnection ic, String text) {
         punctuationPickerVisible = false;
+        ic.beginBatchEdit();
         ic.finishComposingText();
         replaceActivePunctuationIfPossible(ic);
         ic.commitText(text, 1);
+        ic.endBatchEdit();
         if (PunctuationPairs.isWrapPair(text)) {
             sendSoftKey(ic, KeyEvent.KEYCODE_DPAD_LEFT);
         }
@@ -1034,6 +1266,7 @@ public final class KeyboardImeService extends InputMethodService
         }
         hideCandidatePanel();
         long now = SystemClock.uptimeMillis();
+        ic.beginBatchEdit();
         boolean continueCycle = punctuationCycleActive
                 && now - lastPunctuationTapMs <= PUNCTUATION_CYCLE_TIMEOUT_MS
                 && replaceActivePunctuationIfPossible(ic);
@@ -1043,6 +1276,7 @@ public final class KeyboardImeService extends InputMethodService
         String punctuation = PUNCTUATION_CANDIDATES.get(punctuationCycleIndex);
         ic.finishComposingText();
         ic.commitText(punctuation, 1);
+        ic.endBatchEdit();
         punctuationCycleActive = true;
         lastPunctuationTapMs = now;
         lastPunctuationText = punctuation;
@@ -1158,18 +1392,24 @@ public final class KeyboardImeService extends InputMethodService
                             engineCandidates);
                 }
             }
+            List<String> customNineKey = (learningAllowed && localPinyinEngine != null)
+                    ? localPinyinEngine.customPhrasesForNineKey(t9CompositionTokens.toString())
+                    : Collections.emptyList();
             List<String> abbreviationCandidates = localPinyinEngine == null
                     ? Collections.emptyList()
                     : localPinyinEngine.abbreviationCandidatesForNineKey(
                             t9CompositionTokens.toString(),
                             learningAllowed);
-            boolean promoteAbbreviation = shouldPromoteT9AbbreviationCandidates();
+            boolean promoteAbbreviation = shouldPromoteT9AbbreviationCandidates(
+                    engineCandidates, engineAnnotations, abbreviationCandidates);
             activePinyinText = t9PinyinResult.bestDisplayText;
             activeChineseCandidates = mergeT9Candidates(
+                    customNineKey,
                     engineCandidates,
                     abbreviationCandidates,
                     promoteAbbreviation);
             activeChineseCandidateAnnotations = mergeT9CandidateAnnotations(
+                    customNineKey,
                     engineCandidates,
                     engineAnnotations,
                     abbreviationCandidates,
@@ -1181,10 +1421,12 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     private List<String> mergeT9Candidates(
+            List<String> customCandidates,
             List<String> engineCandidates,
             List<String> abbreviationCandidates,
             boolean promoteAbbreviation) {
         List<String> merged = new ArrayList<>();
+        appendT9Candidates(merged, customCandidates);
         if (promoteAbbreviation) {
             appendT9Candidates(merged, abbreviationCandidates);
         }
@@ -1199,6 +1441,7 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     private List<String> mergeT9CandidateAnnotations(
+            List<String> customCandidates,
             List<String> engineCandidates,
             List<String> annotations,
             List<String> abbreviationCandidates,
@@ -1206,6 +1449,14 @@ public final class KeyboardImeService extends InputMethodService
         List<String> mergedCandidates = new ArrayList<>();
         List<String> mergedAnnotations = new ArrayList<>();
         String digits = t9CompositionTokens.toString().replace("'", "");
+        if (customCandidates != null) {
+            for (String candidate : customCandidates) {
+                if (candidate != null && !candidate.isEmpty() && !mergedCandidates.contains(candidate)) {
+                    mergedCandidates.add(candidate);
+                    mergedAnnotations.add(t9PinyinResult.bestDisplayText);
+                }
+            }
+        }
         if (promoteAbbreviation) {
             appendT9AbbreviationAnnotations(
                     abbreviationCandidates,
@@ -1213,6 +1464,7 @@ public final class KeyboardImeService extends InputMethodService
                     mergedAnnotations,
                     digits);
         }
+        int fallbackLookups = 0;
         if (engineCandidates != null) {
             for (int i = 0; i < engineCandidates.size(); i++) {
                 String candidate = engineCandidates.get(i);
@@ -1223,7 +1475,11 @@ public final class KeyboardImeService extends InputMethodService
                     mergedCandidates.add(candidate);
                     String annotation = annotations != null && i < annotations.size() ? annotations.get(i) : "";
                     annotation = normalizeCandidateAnnotation(annotation);
-                    if (annotation.isEmpty() && localPinyinEngine != null) {
+                    // Only run reverse-pinyin backtracking on top candidates needed for preedit display.
+                    if (annotation.isEmpty()
+                            && localPinyinEngine != null
+                            && fallbackLookups < MAX_T9_ANNOTATION_FALLBACKS) {
+                        fallbackLookups++;
                         annotation = localPinyinEngine.pinyinForCandidateMatchingDigits(candidate, digits);
                         if (annotation.isEmpty()) {
                             annotation = localPinyinEngine.pinyinPrefixForCandidateMatchingDigits(candidate, digits);
@@ -1284,10 +1540,31 @@ public final class KeyboardImeService extends InputMethodService
         }
     }
 
-    private boolean shouldPromoteT9AbbreviationCandidates() {
+    private boolean shouldPromoteT9AbbreviationCandidates(
+            List<String> engineCandidates,
+            List<String> engineAnnotations,
+            List<String> abbreviationCandidates) {
+        if (abbreviationCandidates == null || abbreviationCandidates.isEmpty()) {
+            return false;
+        }
         String digits = t9CompositionTokens.toString().replace("'", "");
         if (digits.length() < 2) {
             return false;
+        }
+        // If Rime produced no match or only matched a strict prefix of the typed digits
+        // (e.g. "35" = 大家, "6442635", or "77" = 试试), surface the full-length T9
+        // abbreviation candidates first so candidates never appear stuck on an earlier prefix.
+        if (engineCandidates == null || engineCandidates.isEmpty()) {
+            return true;
+        }
+        if (engineAnnotations != null && !engineAnnotations.isEmpty()) {
+            String topAnnotation = normalizeCandidateAnnotation(engineAnnotations.get(0));
+            if (!topAnnotation.isEmpty()) {
+                int matchedDigits = T9PinyinDecoder.digitsForPinyin(topAnnotation).length();
+                if (matchedDigits > 0 && matchedDigits < digits.length()) {
+                    return true;
+                }
+            }
         }
         char first = digits.charAt(0);
         for (int i = 1; i < digits.length(); i++) {
@@ -1410,24 +1687,26 @@ public final class KeyboardImeService extends InputMethodService
         return Collections.unmodifiableList(candidates);
     }
 
-    private boolean removeLastT9Token() {
+    private int removeLastT9Token() {
         if (t9CompositionTokens.length() == 0) {
-            return false;
+            return 0;
         }
         clearSelectedT9Pinyin();
-        char removed = t9CompositionTokens.charAt(t9CompositionTokens.length() - 1);
+        int removedCount = 1;
         t9CompositionTokens.deleteCharAt(t9CompositionTokens.length() - 1);
-        if (t9CompositionTokens.length() > 0
+        while (t9CompositionTokens.length() > 0
                 && t9CompositionTokens.charAt(t9CompositionTokens.length() - 1) == '\'') {
             t9CompositionTokens.deleteCharAt(t9CompositionTokens.length() - 1);
+            removedCount++;
         }
-        return removed >= '2' && removed <= '9';
+        return removedCount;
     }
 
     private void clearT9State() {
         t9CompositionTokens.setLength(0);
         t9SelectedText.setLength(0);
         t9SelectedPinyinHistory.setLength(0);
+        t9SelectionStack.clear();
         t9PinyinResult = T9PinyinDecoder.EMPTY;
         activePinyinText = "";
         activeChineseCandidates = Collections.emptyList();
@@ -1446,13 +1725,27 @@ public final class KeyboardImeService extends InputMethodService
         t9SelectedPinyinHistory.append(normalized);
     }
 
-    private void removeLastT9SelectedPinyinHistory() {
-        String history = t9SelectedPinyinHistory.toString();
-        t9SelectedPinyinHistory.setLength(0);
-        t9SelectedPinyinHistory.append(T9SelectionHistory.dropLastSyllable(history));
-    }
-
     private void restoreLastT9SelectedSyllable() {
+        if (!t9SelectionStack.isEmpty()) {
+            T9SelectionHistory.Segment lastSeg = t9SelectionStack.remove(t9SelectionStack.size() - 1);
+            if (!lastSeg.text.isEmpty() && t9SelectedText.length() >= lastSeg.text.length()) {
+                t9SelectedText.delete(t9SelectedText.length() - lastSeg.text.length(), t9SelectedText.length());
+            } else {
+                removeLastSelectedT9TextCodePoint();
+            }
+            if (!lastSeg.pinyin.isEmpty()) {
+                String history = t9SelectedPinyinHistory.toString();
+                t9SelectedPinyinHistory.setLength(0);
+                t9SelectedPinyinHistory.append(T9SelectionHistory.dropLastSyllable(history));
+            }
+            String restoredTokens = !lastSeg.rawTokens.isEmpty()
+                    ? T9SelectionHistory.prependRawTokens(t9CompositionTokens.toString(), lastSeg.rawTokens)
+                    : T9SelectionHistory.prependDigits(t9CompositionTokens.toString(), lastSeg.pinyin);
+            t9CompositionTokens.setLength(0);
+            t9CompositionTokens.append(restoredTokens);
+            rebuildChineseEngineForRemainingT9();
+            return;
+        }
         String history = t9SelectedPinyinHistory.toString();
         String last = T9SelectionHistory.lastSyllable(history);
         t9SelectedPinyinHistory.setLength(0);
@@ -1598,9 +1891,9 @@ public final class KeyboardImeService extends InputMethodService
         return digits.substring(digitLength);
     }
 
-    private void removeLeadingT9Tokens(int digitLength) {
+    private String consumeLeadingT9Tokens(int digitLength) {
         if (digitLength <= 0) {
-            return;
+            return "";
         }
         int removedDigits = 0;
         int removeChars = 0;
@@ -1614,7 +1907,9 @@ public final class KeyboardImeService extends InputMethodService
         while (removeChars < t9CompositionTokens.length() && t9CompositionTokens.charAt(removeChars) == '\'') {
             removeChars++;
         }
+        String consumed = t9CompositionTokens.substring(0, removeChars);
         t9CompositionTokens.delete(0, removeChars);
+        return consumed;
     }
 
     private void rebuildChineseEngineForRemainingT9() {
@@ -1627,6 +1922,8 @@ public final class KeyboardImeService extends InputMethodService
             char c = t9CompositionTokens.charAt(i);
             if (c >= '2' && c <= '9') {
                 chineseInputEngine.appendNineKeyDigit(String.valueOf(c));
+            } else if (c == '\'') {
+                chineseInputEngine.appendSeparator();
             }
         }
     }
@@ -1639,25 +1936,63 @@ public final class KeyboardImeService extends InputMethodService
         t9SelectedText.delete(offset, t9SelectedText.length());
     }
 
+    private void markComposingMutation(boolean startingFresh) {
+        if (startingFresh) {
+            compositionAcknowledgedByEditor = false;
+        }
+        lastComposingMutationMs = SystemClock.uptimeMillis();
+    }
+
+    private void ensureChineseEngineAlive() {
+        if (chineseInputEngine instanceof RimeChineseInputEngine && !chineseInputEngine.isReady()) {
+            // Rime was finalized (e.g., Clear Local Data in MainActivity). Immediately fall
+            // back to the lightweight engine and trigger async redeploy off the UI thread.
+            chineseInputEngine = new LegacyPinyinInputEngine(this);
+            chineseInputEngine.setLayout(chineseKeyboardLayout);
+            chineseInputEngine.setLearningAllowed(learningAllowed);
+            pendingRime = null;
+            rimeLoadStarted = false;
+            startRimeLoad();
+        }
+    }
+
     private void startRimeLoad() {
-        if (rimeLoadStarted) {
+        int targetEpoch = RimeChineseInputEngine.currentEpoch();
+        if (rimeLoadStarted && rimeLoadEpoch == targetEpoch) {
             return;
         }
         rimeLoadStarted = true;
-        PinyinEngine.loadExecutor().execute(() -> {
+        rimeLoadEpoch = targetEpoch;
+        PinyinEngine.rimeExecutor().execute(() -> {
             final RimeChineseInputEngine rime = RimeChineseInputEngine.create(getApplicationContext());
             if (rime == null) {
+                mainHandler.post(() -> {
+                    if (rimeLoadEpoch == targetEpoch) {
+                        rimeLoadStarted = false;
+                    }
+                });
                 return;
             }
             mainHandler.post(() -> {
-                pendingRime = rime;
-                adoptPendingRimeIfIdle();
+                if (rime.isReady()) {
+                    pendingRime = rime;
+                    adoptPendingRimeIfIdle();
+                } else {
+                    rimeLoadStarted = false;
+                    startRimeLoad();
+                }
             });
         });
     }
 
     private void adoptPendingRimeIfIdle() {
         if (pendingRime == null || hasActiveComposition()) {
+            return;
+        }
+        if (!pendingRime.isReady()) {
+            pendingRime = null;
+            rimeLoadStarted = false;
+            startRimeLoad();
             return;
         }
         pendingRime.setLayout(chineseKeyboardLayout);
@@ -1673,7 +2008,6 @@ public final class KeyboardImeService extends InputMethodService
         suppressCandidates = editorPolicy.suppressCandidates;
         if (editorPolicy.forceEnglish) {
             language = InputLanguage.ENGLISH;
-            chineseKeyboardLayout = ChineseKeyboardLayout.QWERTY;
         }
         if (chineseInputEngine != null) {
             chineseInputEngine.setLearningAllowed(learningAllowed);
@@ -1690,6 +2024,7 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     private void resetCompositionState() {
+        compositionAcknowledgedByEditor = false;
         if (chineseInputEngine != null) {
             chineseInputEngine.reset();
         }
@@ -1717,6 +2052,26 @@ public final class KeyboardImeService extends InputMethodService
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags));
     }
 
+    private void applyTheme() {
+        palette = IosKeyboardTheme.Palette.of(this);
+        if (keyboardView != null) {
+            keyboardView.applyPalette(palette);
+        }
+        if (candidateStripView != null) {
+            candidateStripView.applyPalette(palette);
+        }
+        if (expandedCandidatePanelView != null) {
+            expandedCandidatePanelView.applyPalette(palette);
+        }
+        if (accessoryBarView != null) {
+            accessoryBarView.applyPalette(palette);
+        }
+        if (keyPopupView != null) {
+            keyPopupView.setPalette(palette);
+        }
+        styleImeSystemBars();
+    }
+
     private void styleImeSystemBars() {
         android.app.Dialog dialog = getWindow();
         if (dialog == null) {
@@ -1727,26 +2082,34 @@ public final class KeyboardImeService extends InputMethodService
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            window.setNavigationBarColor(IosKeyboardTheme.KEYBOARD_BG);
+            window.setNavigationBarColor(palette.keyboardBg);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.setNavigationBarDividerColor(IosKeyboardTheme.KEYBOARD_BG);
+            window.setNavigationBarDividerColor(palette.keyboardBg);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.setNavigationBarContrastEnforced(false);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+            int flags = window.getDecorView().getSystemUiVisibility();
+            if (palette.dark) {
+                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            } else {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            window.getDecorView().setSystemUiVisibility(flags);
         }
-        window.getDecorView().setBackgroundColor(IosKeyboardTheme.KEYBOARD_BG);
+        // Keep the decor transparent so the touch-through popup overhang above the
+        // keyboard never paints an opaque bar over the host app.
+        window.getDecorView().setBackgroundColor(Color.TRANSPARENT);
     }
 
     private boolean isAsciiLetter(String output) {
-        return output != null
-                && output.length() == 1
-                && output.charAt(0) >= 'A'
-                && output.charAt(0) <= 'z'
-                && Character.isLetter(output.charAt(0));
+        if (output == null || output.length() != 1) {
+            return false;
+        }
+        char c = output.charAt(0);
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     }
 
     private boolean isNineKeyPinyinDigit(String output) {
@@ -1788,24 +2151,16 @@ public final class KeyboardImeService extends InputMethodService
         }
     }
 
-    private void updateAutoShiftAfterText(String text) {
-        if (text == null || text.isEmpty()) {
-            return;
+    private void refreshAutoShiftFromContext(InputConnection ic, EditorInfo info) {
+        CharSequence before = ic == null ? null : ic.getTextBeforeCursor(4, 0);
+        int capsMode = 0;
+        if (ic != null && info != null && info.inputType != 0 && editorPolicy.allowAutoCapitalize) {
+            capsMode = ic.getCursorCapsMode(info.inputType);
         }
-        char c = text.charAt(text.length() - 1);
-        shouldAutoShift = c == '.' || c == '!' || c == '?';
-        keyboardView.setAutoShift(shouldAutoShift);
-    }
-
-    private void refreshAutoShiftFromContext(InputConnection ic) {
-        CharSequence before = ic.getTextBeforeCursor(2, 0);
-        if (before == null || before.length() == 0) {
-            shouldAutoShift = true;
-        } else {
-            char c = before.charAt(before.length() - 1);
-            shouldAutoShift = c == '.' || c == '!' || c == '?' || c == '\n';
+        shouldAutoShift = EditorInputPolicy.shouldAutoCapitalize(editorPolicy, language, before, capsMode);
+        if (keyboardView != null) {
+            keyboardView.setAutoShift(shouldAutoShift);
         }
-        keyboardView.setAutoShift(shouldAutoShift);
     }
 
     private int dp(float value) {

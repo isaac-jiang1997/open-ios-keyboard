@@ -248,10 +248,10 @@ final class IosKeyboardLayout {
 
     private static List<List<KeyboardKey>> emojiRows(InputLanguage language) {
         List<List<KeyboardKey>> rows = new ArrayList<>();
-        rows.add(emojiRow("⌛", "😔", "🐎", "🀄", "😦", "🈚", "🍹", "👀"));
-        rows.add(emojiRow("👏", "😅", "😞", "🎊", "🎧", "😐", "🔢", "得"));
-        rows.add(emojiRow("🛞", "+", "💩", "👂", "👌", "☺", "🤔", "🐷"));
-        rows.add(emojiRow("😰", "😂", "🐻", "🐴", "😡", "😉", "✖"));
+        // Category 0: Frequent (rows 0..1)
+        rows.add(emojiRow("😂", "❤️", "🥹", "👍", "🙏", "😊", "😭", "🔥"));
+        rows.add(emojiRow("👌", "🤔", "😅", "🎉", "👏", "🥰", "😎", "👀"));
+        // Category 1: Smileys & Gestures (rows 2..9)
         rows.add(emojiRow("😀", "😃", "😄", "😁", "😆", "🥹", "😇", "🙂"));
         rows.add(emojiRow("🙃", "😉", "😊", "😋", "😎", "😍", "😘", "🥰"));
         rows.add(emojiRow("😗", "😙", "😚", "🤗", "🤩", "🥳", "😏", "😌"));
@@ -260,12 +260,23 @@ final class IosKeyboardLayout {
         rows.add(emojiRow("👋", "🤚", "🖐", "✋", "🖖", "👌", "🤌", "🤏"));
         rows.add(emojiRow("✌️", "🤞", "🫰", "🤟", "🤘", "🤙", "👈", "👉"));
         rows.add(emojiRow("👆", "👇", "☝️", "👍", "👎", "✊", "👊", "👏"));
-        rows.add(emojiRow("🙌", "🫶", "🙏", "💪", "🦾", "🧠", "👀", "👂"));
+        // Category 2: Animals & Nature (rows 10..11)
         rows.add(emojiRow("🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼"));
+        rows.add(emojiRow("🌸", "🌹", "🌻", "🍀", "🌈", "☀️", "🌙", "⭐"));
+        // Category 3: Food & Drink (rows 12..13)
         rows.add(emojiRow("🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓"));
+        rows.add(emojiRow("☕", "🧋", "🍜", "🍔", "🍕", "🍰", "🍺", "🥂"));
+        // Category 4: Activities (row 14)
         rows.add(emojiRow("⚽", "🏀", "🏈", "⚾", "🎾", "🏐", "🎱", "🏓"));
-        rows.add(emojiRow("🚗", "🚕", "🚙", "🚌", "🚎", "🏎", "🚓", "🚑"));
+        // Category 5: Travel & Places (row 15)
+        rows.add(emojiRow("🚗", "🚕", "🚙", "🚌", "✈️", "🚀", "🏠", "🏖️"));
+        // Category 6: Objects (row 16)
+        rows.add(emojiRow("📱", "💻", "📷", "🎧", "💡", "🔑", "🎁", "📌"));
+        // Category 7: Symbols & Hearts (rows 17..18)
         rows.add(emojiRow("❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍"));
+        rows.add(emojiRow("✅", "❌", "⭐", "💯", "✨", "⚡", "🎵", "💬"));
+        // Category 8: Flags (row 19)
+        rows.add(emojiRow("🇨🇳", "🇭🇰", "🇹🇼", "🇺🇸", "🇯🇵", "🇰🇷", "🇬🇧", "🇫🇷"));
         rows.add(row(
                 new KeyboardKey("ABC", null, KeyAction.MODE_ABC, 1.0f),
                 new KeyboardKey("delete", null, KeyAction.BACKSPACE, 1.0f)));

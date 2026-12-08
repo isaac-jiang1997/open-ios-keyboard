@@ -26,6 +26,7 @@ public final class IosAccessoryBarView extends View {
     private final Rect iconBounds = new Rect();
     private final RectF globeBounds = new RectF();
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private IosKeyboardTheme.Palette palette = IosKeyboardTheme.Palette.LIGHT;
     private Listener listener;
     private boolean pointerDownInGlobe;
     private boolean longPressFired;
@@ -41,11 +42,21 @@ public final class IosAccessoryBarView extends View {
     public IosAccessoryBarView(Context context) {
         super(context);
         setWillNotDraw(false);
-        setBackgroundColor(IosKeyboardTheme.KEYBOARD_BG);
         setFocusable(false);
         setFocusableInTouchMode(false);
-        globeIcon = context.getDrawable(R.drawable.ic_keyboard_globe_ios_style);
+        Drawable raw = context.getDrawable(R.drawable.ic_keyboard_globe_ios_style);
+        globeIcon = raw == null ? null : raw.mutate();
         setContentDescription("Switch keyboard");
+        applyPalette(IosKeyboardTheme.Palette.of(context));
+    }
+
+    void applyPalette(IosKeyboardTheme.Palette palette) {
+        this.palette = palette == null ? IosKeyboardTheme.Palette.LIGHT : palette;
+        setBackgroundColor(this.palette.keyboardBg);
+        if (globeIcon != null) {
+            globeIcon.setTint(this.palette.textSecondary);
+        }
+        invalidate();
     }
 
     void setListener(Listener listener) {
@@ -69,7 +80,7 @@ public final class IosAccessoryBarView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        canvas.drawColor(IosKeyboardTheme.KEYBOARD_BG);
+        canvas.drawColor(palette.keyboardBg);
         float scale = IosKeyboardTheme.scale(getWidth());
         int centerY = Math.round(getHeight() * 0.48f);
         int iconSize = dp(28);

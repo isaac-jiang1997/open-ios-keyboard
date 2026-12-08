@@ -21,6 +21,7 @@ public final class ExpandedCandidatePanelView extends ScrollView {
     }
 
     private final LinearLayout rows;
+    private IosKeyboardTheme.Palette palette = IosKeyboardTheme.Palette.LIGHT;
     private Listener listener;
 
     public ExpandedCandidatePanelView(Context context) {
@@ -28,17 +29,22 @@ public final class ExpandedCandidatePanelView extends ScrollView {
         setFillViewport(false);
         setVerticalScrollBarEnabled(false);
         setOverScrollMode(OVER_SCROLL_NEVER);
-        setBackgroundColor(IosKeyboardTheme.KEYBOARD_BG);
 
         rows = new LinearLayout(context);
         rows.setOrientation(LinearLayout.VERTICAL);
-        rows.setBackgroundColor(IosKeyboardTheme.KEYBOARD_BG);
         rows.setPadding(0, 0, 0, dp(8));
         addView(rows, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT,
                 ScrollView.LayoutParams.WRAP_CONTENT));
 
+        applyPalette(IosKeyboardTheme.Palette.of(context));
         setCandidates(Collections.emptyList());
+    }
+
+    void applyPalette(IosKeyboardTheme.Palette palette) {
+        this.palette = palette == null ? IosKeyboardTheme.Palette.LIGHT : palette;
+        setBackgroundColor(this.palette.keyboardBg);
+        rows.setBackgroundColor(this.palette.keyboardBg);
     }
 
     void setListener(Listener listener) {
@@ -87,7 +93,7 @@ public final class ExpandedCandidatePanelView extends ScrollView {
         view.setText(displayText);
         view.setSingleLine(true);
         view.setGravity(Gravity.CENTER);
-        view.setTextColor(IosKeyboardTheme.TEXT_PRIMARY);
+        view.setTextColor(palette.textPrimary);
         view.setTextSize(22);
         view.setIncludeFontPadding(false);
         view.setBackgroundColor(Color.TRANSPARENT);
@@ -103,7 +109,7 @@ public final class ExpandedCandidatePanelView extends ScrollView {
 
     private android.view.View divider() {
         android.view.View divider = new android.view.View(getContext());
-        divider.setBackgroundColor(Color.rgb(177, 182, 190));
+        divider.setBackgroundColor(palette.divider);
         return divider;
     }
 

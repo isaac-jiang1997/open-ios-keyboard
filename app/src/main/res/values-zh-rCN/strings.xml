@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Open iOS Keyboard</string>
+    <string name="ime_name">Open iOS Keyboard</string>
+    <string name="subtype_english">英文 (US)</string>
+    <string name="subtype_chinese_simplified">简体中文</string>
+    <string name="enable_keyboard">启用键盘</string>
+    <string name="switch_keyboard">切换输入法</string>
+    <string name="onboarding_title">Open iOS Keyboard</string>
+    <string name="onboarding_body">按 iOS 键盘键位与输入节奏设计的开源离线 Android 输入法。</string>
+    <string name="custom_phrase_title">自定义短语</string>
+    <string name="custom_phrase_pinyin_hint">拼音，例如 nihao</string>
+    <string name="custom_phrase_text_hint">短语内容，例如 你好</string>
+    <string name="add_phrase">添加短语</string>
+    <string name="delete_phrase">删除</string>
+    <string name="clear_local_data">清除本地数据</string>
+    <string name="clear_local_data_confirm">将删除本机保存的自定义短语、本地候选词频以及 Rime 学习记录。</string>
+    <string name="clear_local_data_confirm_action">清除</string>
+    <string name="clear_local_data_done">已清除本地键盘数据</string>
+    <string name="clear_local_data_failed">部分本地数据未能清除</string>
+    <string name="privacy_note">完全离线运行，词频学习与自定义短语仅保存在本机。</string>
+    <string name="license_note">遵循 GPL-3.0 开源协议，原创键盘代码同时提供 Apache-2.0 授权。</string>
+</resources>

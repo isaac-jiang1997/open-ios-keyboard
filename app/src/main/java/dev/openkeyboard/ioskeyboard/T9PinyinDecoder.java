@@ -40,6 +40,7 @@ final class T9PinyinDecoder {
     ));
 
     private final Map<String, List<String>> syllablesByDigits = new HashMap<>();
+    private final Map<String, List<String>> prefixesByDigits = new HashMap<>();
 
     T9PinyinDecoder() {
         for (String syllable : PINYIN_SYLLABLES) {
@@ -50,9 +51,45 @@ final class T9PinyinDecoder {
                 syllablesByDigits.put(digits, list);
             }
             list.add(syllable);
+            for (int len = 1; len < syllable.length(); len++) {
+                String prefix = syllable.substring(0, len);
+                String prefixDigits = digits.substring(0, len);
+                List<String> prefixList = prefixesByDigits.get(prefixDigits);
+                if (prefixList == null) {
+                    prefixList = new ArrayList<>();
+                    prefixesByDigits.put(prefixDigits, prefixList);
+                }
+                if (!prefixList.contains(prefix)) {
+                    prefixList.add(prefix);
+                }
+            }
         }
         prefer("64", "ni", "mi", "m", "n");
         prefer("426", "hao", "gan", "gao");
+        preferPrefix("4", "h", "g");
+        preferPrefix("5", "j", "l", "k");
+        preferPrefix("6", "n", "m", "o");
+        preferPrefix("7", "s", "q", "r", "p");
+        preferPrefix("8", "t", "u", "v");
+        preferPrefix("9", "w", "x", "y", "z");
+        preferPrefix("94", "zh", "xi", "yi", "zi");
+        preferPrefix("24", "ch", "bi", "ci");
+        preferPrefix("74", "sh", "qi", "pi", "ri");
+    }
+
+    private void preferPrefix(String digits, String... ordered) {
+        List<String> existing = prefixesByDigits.get(digits);
+        if (existing == null) {
+            existing = new ArrayList<>();
+        }
+        List<String> merged = new ArrayList<>();
+        Collections.addAll(merged, ordered);
+        for (String item : existing) {
+            if (!merged.contains(item)) {
+                merged.add(item);
+            }
+        }
+        prefixesByDigits.put(digits, merged);
     }
 
     Result decode(String tokens) {
@@ -100,25 +137,62 @@ final class T9PinyinDecoder {
             return cached;
         }
         List<String> best = Collections.emptyList();
+        int bestScore = Integer.MIN_VALUE;
         for (int end = Math.min(digits.length(), start + 6); end > start; end--) {
             String token = digits.substring(start, end);
             List<String> syllables = syllablesByDigits.get(token);
-            if (syllables == null || syllables.isEmpty()) {
+            boolean isFullSyllable = syllables != null && !syllables.isEmpty();
+            String syllable = null;
+            if (isFullSyllable) {
+                syllable = syllables.get(0);
+            } else if (end == digits.length()) {
+                // Allow a valid in-progress syllable prefix at the tail (e.g. "96942648" -> "wo xiang t")
+                // so mid-word keystrokes don't collapse back into raw digits.
+                List<String> prefixes = prefixesByDigits.get(token);
+                if (prefixes != null && !prefixes.isEmpty()) {
+                    syllable = prefixes.get(0);
+                }
+            }
+            if (syllable == null) {
                 continue;
             }
-            String syllable = syllables.get(0);
             if (end == digits.length()) {
-                best = Collections.singletonList(syllable);
-                break;
+                List<String> candidate = Collections.singletonList(syllable);
+                int candidateScore = score(candidate) - (isFullSyllable ? 0 : 4);
+                if (best.isEmpty() || candidateScore > bestScore) {
+                    best = candidate;
+                    bestScore = candidateScore;
+                }
+                if (isFullSyllable) {
+                    break;
+                }
+                continue;
             }
             List<String> rest = segment(digits, end, memo);
             if (!rest.isEmpty()) {
-                List<String> candidate = new ArrayList<>();
+                List<String> candidate = new ArrayList<>(1 + rest.size());
                 candidate.add(syllable);
                 candidate.addAll(rest);
-                if (best.isEmpty() || score(candidate) > score(best)) {
+                int candidateScore = score(candidate);
+                if (best.isEmpty() || candidateScore > bestScore) {
                     best = candidate;
+                    bestScore = candidateScore;
                 }
+            }
+        }
+        if (best.isEmpty()) {
+            // Graceful single-initial fallback when a digit pair isn't a full syllable
+            // (e.g. T9 abbreviation like "35" -> "d j" or "6442635" -> "ni hao d j").
+            List<String> initials = preferredInitialsForDigit(digits.substring(start, start + 1));
+            String head = initials.isEmpty() ? digits.substring(start, start + 1) : initials.get(0);
+            if (start + 1 >= digits.length()) {
+                best = Collections.singletonList(head);
+            } else {
+                List<String> rest = segment(digits, start + 1, memo);
+                List<String> candidate = new ArrayList<>(1 + rest.size());
+                candidate.add(head);
+                candidate.addAll(rest);
+                best = candidate;
             }
         }
         memo.put(start, best);

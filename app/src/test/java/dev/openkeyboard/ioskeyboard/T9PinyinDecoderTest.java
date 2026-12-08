@@ -33,4 +33,19 @@ class T9PinyinDecoderTest {
         assertTrue(result.pinyinCandidates.contains("s"));
         assertTrue(result.pinyinCandidates.contains("q"));
     }
+
+    @Test
+    void trailingIncompleteSyllableKeepsLeadingPinyinInsteadOfRawDigits() {
+        T9PinyinDecoder.Result result = new T9PinyinDecoder().decode("96942648");
+
+        assertEquals("wo xiang t", result.bestDisplayText);
+    }
+
+    @Test
+    void nonSyllableAbbreviationSequenceDoesNotCollapseToRawDigits() {
+        T9PinyinDecoder.Result result = new T9PinyinDecoder().decode("6442635");
+
+        assertTrue(result.bestDisplayText.startsWith("ni hao "),
+                "Expected leading pinyin preserved, got: " + result.bestDisplayText);
+    }
 }

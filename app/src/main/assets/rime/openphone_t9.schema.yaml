@@ -46,7 +46,10 @@ speller:
   alphabet: "1234567890"
   delimiter: " '"
   algebra:
-    - pinyin:/abbreviation
+    # Keep T9 prism full-syllable only: putting abbrev/^([a-z]).+$/$1/ before
+    # xlit maps each digit 2-9 to 40-100 syllable IDs and explodes Table::Query
+    # BFS on multi-syllable T9 inputs. Pure T9 abbreviations are served in O(1)
+    # by the digit-indexed abbreviation table in PinyinEngine.
     - xlit/abcdefghijklmnopqrstuvwxyz/22233344455566677778889999/
 
 translator:
@@ -54,6 +57,8 @@ translator:
   prism: openphone_t9
   enable_sentence: true
   enable_completion: true
+  spelling_hints: 12
+  always_show_comments: true
 
 punctuator:
   import_preset: symbols
