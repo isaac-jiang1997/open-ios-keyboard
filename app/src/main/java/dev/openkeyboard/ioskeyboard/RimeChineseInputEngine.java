@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.Locale;
 
 final class RimeChineseInputEngine implements ChineseInputEngine {
-    private static final String ASSET_VERSION = "rime-assets-2026-12-09.1-t9-abbrev";
+    private static final String ASSET_VERSION = "rime-assets-2026-12-09.2-t9-hints";
     private static final String SCHEMA_PINYIN = "openphone_pinyin";
     private static final String SCHEMA_T9 = "openphone_t9";
     private static final int KEY_BACKSPACE = 0xff08;

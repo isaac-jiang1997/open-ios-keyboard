@@ -29,7 +29,8 @@ public final class KeyboardImeService extends InputMethodService
     private static final int CANDIDATE_STRIP_HEIGHT_DP = 58;
     private static final int POPUP_OVERHANG_DP = 64;
     private static final long PUNCTUATION_CYCLE_TIMEOUT_MS = 900L;
-    private static final long COMPOSING_ACK_GRACE_MS = 250L;
+    private static final long COMPOSING_ACK_GRACE_MS = 400L;
+    private static final long COMPOSING_OUTSIDE_GRACE_MS = 300L;
     private static final int MAX_T9_ANNOTATION_FALLBACKS = 8;
     private static final String PREFS_NAME = "keyboard_state";
     private static final String PREF_LANGUAGE = "language";
@@ -341,14 +342,14 @@ public final class KeyboardImeService extends InputMethodService
         if (handlingSelectionUpdate || !hasActiveComposition()) {
             return;
         }
+        long elapsedSinceMutation = SystemClock.uptimeMillis() - lastComposingMutationMs;
         if (candidatesStart < 0) {
-            // Fast typing often sends the first letter of the next word before the
-            // host editor echoes back the previous commit's (-1, -1) selection update.
-            // Ignore unacknowledged transient (-1, -1) updates within the grace window.
-            boolean withinGrace = !compositionAcknowledgedByEditor
-                    && newSelStart == newSelEnd
-                    && (SystemClock.uptimeMillis() - lastComposingMutationMs) < COMPOSING_ACK_GRACE_MS;
-            if (withinGrace) {
+            // Host editors (WeChat, Chrome, WebViews, custom EditTexts) frequently emit
+            // transient (-1, -1) selection callbacks while rapid setComposingText() calls
+            // are in flight — both on the first keystroke and mid-word as T9 preedit text
+            // changes length. Only reset when the user selects a range or after our own
+            // composing updates have settled.
+            if (newSelStart == newSelEnd && elapsedSinceMutation < COMPOSING_ACK_GRACE_MS) {
                 return;
             }
             handlingSelectionUpdate = true;
@@ -358,11 +359,25 @@ public final class KeyboardImeService extends InputMethodService
             return;
         }
         compositionAcknowledgedByEditor = true;
-        boolean cursorOutside = newSelStart < candidatesStart
-                || newSelStart > candidatesEnd
-                || newSelEnd < candidatesStart
-                || newSelEnd > candidatesEnd;
-        if (cursorOutside || newSelStart != newSelEnd) {
+        if (newSelStart != newSelEnd) {
+            handlingSelectionUpdate = true;
+            InputConnection ic = getCurrentInputConnection();
+            if (ic != null) {
+                ic.finishComposingText();
+            }
+            resetCompositionState();
+            handlingSelectionUpdate = false;
+            updateCandidates();
+            return;
+        }
+        boolean cursorBeforeComposing = newSelStart < candidatesStart;
+        boolean cursorAfterComposing = newSelStart > candidatesEnd;
+        // During rapid 9-key typing, an async callback can briefly report a stale
+        // candidatesEnd smaller than newSelStart when composing text just grew.
+        if (cursorAfterComposing && elapsedSinceMutation < COMPOSING_OUTSIDE_GRACE_MS) {
+            return;
+        }
+        if (cursorBeforeComposing || cursorAfterComposing) {
             handlingSelectionUpdate = true;
             InputConnection ic = getCurrentInputConnection();
             if (ic != null) {
@@ -1385,7 +1400,8 @@ public final class KeyboardImeService extends InputMethodService
                     : localPinyinEngine.abbreviationCandidatesForNineKey(
                             t9CompositionTokens.toString(),
                             learningAllowed);
-            boolean promoteAbbreviation = shouldPromoteT9AbbreviationCandidates();
+            boolean promoteAbbreviation = shouldPromoteT9AbbreviationCandidates(
+                    engineCandidates, engineAnnotations, abbreviationCandidates);
             activePinyinText = t9PinyinResult.bestDisplayText;
             activeChineseCandidates = mergeT9Candidates(
                     customNineKey,
@@ -1524,10 +1540,31 @@ public final class KeyboardImeService extends InputMethodService
         }
     }
 
-    private boolean shouldPromoteT9AbbreviationCandidates() {
+    private boolean shouldPromoteT9AbbreviationCandidates(
+            List<String> engineCandidates,
+            List<String> engineAnnotations,
+            List<String> abbreviationCandidates) {
+        if (abbreviationCandidates == null || abbreviationCandidates.isEmpty()) {
+            return false;
+        }
         String digits = t9CompositionTokens.toString().replace("'", "");
         if (digits.length() < 2) {
             return false;
+        }
+        // If Rime produced no match or only matched a strict prefix of the typed digits
+        // (e.g. "35" = 大家, "6442635", or "77" = 试试), surface the full-length T9
+        // abbreviation candidates first so candidates never appear stuck on an earlier prefix.
+        if (engineCandidates == null || engineCandidates.isEmpty()) {
+            return true;
+        }
+        if (engineAnnotations != null && !engineAnnotations.isEmpty()) {
+            String topAnnotation = normalizeCandidateAnnotation(engineAnnotations.get(0));
+            if (!topAnnotation.isEmpty()) {
+                int matchedDigits = T9PinyinDecoder.digitsForPinyin(topAnnotation).length();
+                if (matchedDigits > 0 && matchedDigits < digits.length()) {
+                    return true;
+                }
+            }
         }
         char first = digits.charAt(0);
         for (int i = 1; i < digits.length(); i++) {
