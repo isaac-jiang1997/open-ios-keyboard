@@ -5,12 +5,15 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.inputmethodservice.InputMethodService;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InlineSuggestionsRequest;
+import android.view.inputmethod.InlineSuggestionsResponse;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.InputMethodSubtype;
@@ -89,6 +92,10 @@ public final class KeyboardImeService extends InputMethodService
     private boolean suppressEnglishPredictionForCurrentWord;
     private boolean undoChipVisible;
     private String undoChipDeletedText = "";
+    private long inlineAutofillGeneration;
+    private boolean hasInlineAutofill;
+    private List<View> pendingInlineScrollable = Collections.emptyList();
+    private List<View> pendingInlinePinned = Collections.emptyList();
     private RimeChineseInputEngine pendingRime;
     private boolean rimeLoadStarted;
     private int rimeLoadEpoch = -1;
@@ -166,6 +173,11 @@ public final class KeyboardImeService extends InputMethodService
         chineseInputEngine.setLearningAllowed(learningAllowed);
         candidateStripView = new CandidateStripView(this);
         candidateStripView.setListener(this);
+        if (hasInlineAutofill && (!pendingInlineScrollable.isEmpty() || !pendingInlinePinned.isEmpty())) {
+            candidateStripView.setInlineAutofillSuggestions(pendingInlineScrollable, pendingInlinePinned);
+            pendingInlineScrollable = Collections.emptyList();
+            pendingInlinePinned = Collections.emptyList();
+        }
         expandedCandidatePanelView = new ExpandedCandidatePanelView(this);
         expandedCandidatePanelView.setListener(this);
         expandedCandidatePanelView.setVisibility(View.GONE);
@@ -262,12 +274,61 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     @Override
+    public InlineSuggestionsRequest onCreateInlineSuggestionsRequest(Bundle uiExtras) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return null;
+        }
+        return InlineAutofillHelper.createRequest(this, palette);
+    }
+
+    @Override
+    public boolean onInlineSuggestionsResponse(InlineSuggestionsResponse response) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return false;
+        }
+        final long generation = ++inlineAutofillGeneration;
+        InlineAutofillHelper.inflateResponse(this, response, generation, (gen, scrollable, pinned) -> {
+            if (gen != inlineAutofillGeneration) {
+                return;
+            }
+            boolean any = !scrollable.isEmpty() || !pinned.isEmpty();
+            hasInlineAutofill = any;
+            if (candidateStripView != null) {
+                pendingInlineScrollable = Collections.emptyList();
+                pendingInlinePinned = Collections.emptyList();
+                if (any) {
+                    candidateStripView.setInlineAutofillSuggestions(scrollable, pinned);
+                } else {
+                    candidateStripView.clearInlineAutofill();
+                }
+                updateCandidates();
+                candidateStripView.requestLayout();
+            } else {
+                pendingInlineScrollable = any ? scrollable : Collections.emptyList();
+                pendingInlinePinned = any ? pinned : Collections.emptyList();
+            }
+        });
+        return true;
+    }
+
+    private void clearInlineAutofillState() {
+        inlineAutofillGeneration++;
+        hasInlineAutofill = false;
+        pendingInlineScrollable = Collections.emptyList();
+        pendingInlinePinned = Collections.emptyList();
+        if (candidateStripView != null) {
+            candidateStripView.clearInlineAutofill();
+        }
+    }
+
+    @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
         super.onStartInput(attribute, restarting);
         applyTheme();
         ensureChineseEngineAlive();
         if (!restarting) {
             finishAndResetComposition();
+            clearInlineAutofillState();
             clearUndoChip();
             clearAutoCorrectUndo();
             suppressEnglishPredictionForCurrentWord = false;
@@ -352,6 +413,7 @@ public final class KeyboardImeService extends InputMethodService
     public void onFinishInput() {
         super.onFinishInput();
         finishAndResetComposition();
+        clearInlineAutofillState();
         clearUndoChip();
         clearAutoCorrectUndo();
         suppressEnglishPredictionForCurrentWord = false;
@@ -1311,7 +1373,7 @@ public final class KeyboardImeService extends InputMethodService
             }
             keyboardView.setMode(mode);
         }
-        updateDynamicHitTargets(getCurrentInputConnection());
+        updateCandidates();
     }
 
     private void updateCandidates() {
@@ -1322,15 +1384,32 @@ public final class KeyboardImeService extends InputMethodService
         }
         updateDynamicHitTargets(ic);
         if (candidateStripView != null) {
+            boolean undoActive = undoChipVisible && richIc.hasUndoSnapshot();
+            boolean chineseQwertyComposing = language == InputLanguage.CHINESE
+                    && chineseInputEngine != null
+                    && chineseInputEngine.hasComposition();
+            boolean chineseNineKeyComposing = isChineseNineKeyComposing();
+            boolean showInlineAutofill = InlineAutofillClipMath.shouldShowInlineAutofill(
+                    hasInlineAutofill && candidateStripView.hasInlineAutofillSuggestions(),
+                    undoActive,
+                    punctuationPickerVisible,
+                    chineseNineKeyComposing || chineseQwertyComposing,
+                    keyboardMode == KeyboardMode.EMOJI);
+
             if (suppressCandidates) {
                 currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
-                candidateStripView.setReserveSpaceWhenEmpty(false);
-                candidateStripView.setCandidates(Collections.emptyList(), "");
                 hideCandidatePanel();
+                if (showInlineAutofill) {
+                    candidateStripView.setReserveSpaceWhenEmpty(true);
+                    candidateStripView.showInlineAutofill();
+                } else {
+                    candidateStripView.setReserveSpaceWhenEmpty(false);
+                    candidateStripView.setCandidates(Collections.emptyList(), "");
+                }
                 return;
             }
             candidateStripView.setReserveSpaceWhenEmpty(shouldReserveCandidateStrip());
-            if (undoChipVisible && richIc.hasUndoSnapshot()) {
+            if (undoActive) {
                 hideCandidatePanel();
                 candidateStripView.setUndoDeleteAction(formatUndoDeleteLabel(undoChipDeletedText), () -> {
                     InputConnection currentIc = getCurrentInputConnection();
@@ -1349,13 +1428,25 @@ public final class KeyboardImeService extends InputMethodService
                 updateExpandedCandidatePanel();
                 return;
             }
-            if (isChineseNineKeyComposing()) {
+            if (chineseNineKeyComposing) {
                 currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
                 candidateStripView.setCandidateRows(
                         orderedT9PinyinCandidates(),
                         activeChineseCandidates,
                         true);
                 updateExpandedCandidatePanel();
+                return;
+            }
+            if (chineseQwertyComposing) {
+                currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
+                candidateStripView.setCandidates(currentCandidates(), chineseInputEngine.preedit());
+                updateExpandedCandidatePanel();
+                return;
+            }
+            if (showInlineAutofill) {
+                currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
+                hideCandidatePanel();
+                candidateStripView.showInlineAutofill();
                 return;
             }
             if (language == InputLanguage.ENGLISH) {
@@ -1375,12 +1466,7 @@ public final class KeyboardImeService extends InputMethodService
                 return;
             }
             currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
-            String composing = language == InputLanguage.CHINESE
-                    && chineseInputEngine != null
-                    && chineseInputEngine.hasComposition()
-                    ? chineseInputEngine.preedit()
-                    : "";
-            candidateStripView.setCandidates(currentCandidates(), composing);
+            candidateStripView.setCandidates(Collections.emptyList(), "");
             updateExpandedCandidatePanel();
         }
     }
@@ -1443,7 +1529,13 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     private boolean shouldReserveCandidateStrip() {
-        if (suppressCandidates || keyboardMode == KeyboardMode.EMOJI) {
+        if (keyboardMode == KeyboardMode.EMOJI) {
+            return false;
+        }
+        if (hasInlineAutofill) {
+            return true;
+        }
+        if (suppressCandidates) {
             return false;
         }
         if (punctuationPickerVisible || undoChipVisible) {

@@ -48,6 +48,8 @@ public final class CandidateStripView extends LinearLayout {
     private final GradientDrawable undoChipBg;
     private Runnable undoAction;
 
+    private final InlineAutofillStripView inlineAutofillStrip;
+
     private final List<TextView> pinyinViewPool = new ArrayList<>();
     private final List<TextView> candidateViewPool = new ArrayList<>();
     private IosKeyboardTheme.Palette palette = IosKeyboardTheme.Palette.LIGHT;
@@ -201,6 +203,12 @@ public final class CandidateStripView extends LinearLayout {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.MATCH_PARENT));
 
+        inlineAutofillStrip = new InlineAutofillStripView(context);
+        inlineAutofillStrip.setVisibility(View.GONE);
+        addView(inlineAutofillStrip, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
+
         applyPalette(IosKeyboardTheme.Palette.of(context));
         setCandidateRows(Collections.emptyList(), Collections.emptyList(), false);
     }
@@ -219,6 +227,7 @@ public final class CandidateStripView extends LinearLayout {
         undoRow.setBackgroundColor(this.palette.keyboardBg);
         undoChipBg.setColor(this.palette.keyBg);
         undoChip.setTextColor(this.palette.textPrimary);
+        inlineAutofillStrip.applyPalette(this.palette);
         for (View sep : englishDividers) {
             sep.setBackgroundColor(this.palette.dividerStrong);
         }
@@ -251,6 +260,37 @@ public final class CandidateStripView extends LinearLayout {
         expandButton.setText(expanded ? "⌃" : "⌄");
     }
 
+    void setInlineAutofillSuggestions(List<View> scrollable, List<View> pinned) {
+        inlineAutofillStrip.setSuggestions(scrollable, pinned);
+    }
+
+    void clearInlineAutofill() {
+        inlineAutofillStrip.clearSuggestions();
+        inlineAutofillStrip.setVisibility(View.GONE);
+    }
+
+    boolean hasInlineAutofillSuggestions() {
+        return inlineAutofillStrip.hasSuggestions();
+    }
+
+    void showInlineAutofill() {
+        if (!inlineAutofillStrip.hasSuggestions()) {
+            inlineAutofillStrip.setVisibility(View.GONE);
+            setCandidateRows(Collections.emptyList(), Collections.emptyList(), false);
+            return;
+        }
+        undoAction = null;
+        undoRow.setVisibility(View.GONE);
+        englishRow.setVisibility(View.GONE);
+        englishPrimaryHighlighted = false;
+        pinyinScroll.setVisibility(View.GONE);
+        rowDivider.setVisibility(View.GONE);
+        bottomRow.setVisibility(View.GONE);
+        setVisibility(View.VISIBLE);
+        inlineAutofillStrip.setVisibility(View.VISIBLE);
+        setExpanded(false);
+    }
+
     void setUndoDeleteAction(String label, Runnable onUndo) {
         if (label == null || label.isEmpty() || onUndo == null) {
             undoAction = null;
@@ -263,6 +303,7 @@ public final class CandidateStripView extends LinearLayout {
         rowDivider.setVisibility(View.GONE);
         bottomRow.setVisibility(View.GONE);
         englishRow.setVisibility(View.GONE);
+        inlineAutofillStrip.setVisibility(View.GONE);
         undoChip.setText(label);
         undoRow.setVisibility(View.VISIBLE);
         setExpanded(false);
@@ -271,6 +312,7 @@ public final class CandidateStripView extends LinearLayout {
     void setEnglishPredictions(String rawWord, List<String> suggestions, boolean autoCorrectPrimary) {
         undoAction = null;
         undoRow.setVisibility(View.GONE);
+        inlineAutofillStrip.setVisibility(View.GONE);
         boolean hasRaw = rawWord != null && !rawWord.isEmpty();
         boolean hasSuggestions = suggestions != null && !suggestions.isEmpty();
         if (!hasRaw && !hasSuggestions) {
@@ -327,6 +369,7 @@ public final class CandidateStripView extends LinearLayout {
         undoAction = null;
         undoRow.setVisibility(View.GONE);
         englishRow.setVisibility(View.GONE);
+        inlineAutofillStrip.setVisibility(View.GONE);
         englishPrimaryHighlighted = false;
 
         boolean hasPinyin = pinyinCandidates != null && !pinyinCandidates.isEmpty();
@@ -373,6 +416,7 @@ public final class CandidateStripView extends LinearLayout {
         undoAction = null;
         undoRow.setVisibility(View.GONE);
         englishRow.setVisibility(View.GONE);
+        inlineAutofillStrip.setVisibility(View.GONE);
         englishPrimaryHighlighted = false;
 
         boolean hasCandidates = punctuationCandidates != null && !punctuationCandidates.isEmpty();
