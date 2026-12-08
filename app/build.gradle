@@ -11,8 +11,8 @@ android {
         applicationId "dev.openkeyboard.ioskeyboard"
         minSdk 23
         targetSdk 35
-        versionCode 3
-        versionName "0.2.0"
+        versionCode 4
+        versionName "0.2.1"
 
         externalNativeBuild {
             cmake {
@@ -41,6 +41,8 @@ android {
 }
 
 dependencies {
+    implementation "androidx.autofill:autofill:1.1.0"
+    compileOnly "androidx.annotation:annotation:1.1.0"
     testImplementation "org.junit.jupiter:junit-jupiter:5.10.2"
     testImplementation "net.jqwik:jqwik:1.9.0"
     // Gradle 9+ requires the JUnit Platform launcher on the test runtime classpath
