@@ -8,7 +8,6 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
@@ -29,9 +28,8 @@ public final class KeyboardImeService extends InputMethodService
     private static final int CANDIDATE_STRIP_HEIGHT_DP = 58;
     private static final int POPUP_OVERHANG_DP = 64;
     private static final long PUNCTUATION_CYCLE_TIMEOUT_MS = 900L;
-    private static final long COMPOSING_ACK_GRACE_MS = 400L;
-    private static final long COMPOSING_OUTSIDE_GRACE_MS = 300L;
     private static final int MAX_T9_ANNOTATION_FALLBACKS = 8;
+    private static final int MAX_T9_HYBRID_STITCHES = 4;
     private static final String PREFS_NAME = "keyboard_state";
     private static final String PREF_LANGUAGE = "language";
     private static final String PREF_CHINESE_LAYOUT = "chinese_layout";
@@ -80,8 +78,17 @@ public final class KeyboardImeService extends InputMethodService
     private EditorInputPolicy editorPolicy = EditorInputPolicy.from(null);
     private boolean suppressCandidates;
     private boolean handlingSelectionUpdate;
-    private boolean compositionAcknowledgedByEditor;
-    private long lastComposingMutationMs;
+    private final RichInputConnection richIc = new RichInputConnection();
+    private KeyboardPreferences preferences;
+    private EmojiHistoryStore emojiHistoryStore;
+    private EnglishPredictor englishPredictor;
+    private EnglishPredictor.Prediction currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
+    private String lastAutoCorrectedFrom = "";
+    private String lastAutoCorrectedTo = "";
+    private String lastAutoCorrectedSuffix = "";
+    private boolean suppressEnglishPredictionForCurrentWord;
+    private boolean undoChipVisible;
+    private String undoChipDeletedText = "";
     private RimeChineseInputEngine pendingRime;
     private boolean rimeLoadStarted;
     private int rimeLoadEpoch = -1;
@@ -91,6 +98,9 @@ public final class KeyboardImeService extends InputMethodService
     @Override
     public void onCreate() {
         super.onCreate();
+        preferences = KeyboardPreferences.getInstance(this);
+        emojiHistoryStore = EmojiHistoryStore.getInstance(this);
+        englishPredictor = EnglishPredictor.getInstance(this);
         palette = IosKeyboardTheme.Palette.of(this);
         restoreBaseInputMode();
         styleImeSystemBars();
@@ -135,6 +145,15 @@ public final class KeyboardImeService extends InputMethodService
 
     @Override
     public View onCreateInputView() {
+        if (preferences == null) {
+            preferences = KeyboardPreferences.getInstance(this);
+        }
+        if (emojiHistoryStore == null) {
+            emojiHistoryStore = EmojiHistoryStore.getInstance(this);
+        }
+        if (englishPredictor == null) {
+            englishPredictor = EnglishPredictor.getInstance(this);
+        }
         if (localPinyinEngine == null) {
             localPinyinEngine = PinyinEngine.getInstance(this);
         }
@@ -156,6 +175,7 @@ public final class KeyboardImeService extends InputMethodService
         keyboardView.setLanguage(language);
         keyboardView.setChineseKeyboardLayout(chineseKeyboardLayout);
         keyboardView.setAutoShift(shouldAutoShift);
+        keyboardView.setRecentEmojis(emojiHistoryStore.recentEmojis());
 
         accessoryBarView = new IosAccessoryBarView(this);
         accessoryBarView.setListener(this);
@@ -248,6 +268,11 @@ public final class KeyboardImeService extends InputMethodService
         ensureChineseEngineAlive();
         if (!restarting) {
             finishAndResetComposition();
+            clearUndoChip();
+            clearAutoCorrectUndo();
+            suppressEnglishPredictionForCurrentWord = false;
+            currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
+            richIc.clearUndoSnapshot();
         }
         applyEditorPolicy(attribute);
         refreshAutoShiftFromContext(getCurrentInputConnection(), attribute);
@@ -261,6 +286,7 @@ public final class KeyboardImeService extends InputMethodService
             keyboardView.setChineseKeyboardLayout(chineseKeyboardLayout);
             keyboardView.setAutoShift(shouldAutoShift);
             keyboardView.setSensitiveInput(suppressCandidates);
+            keyboardView.refreshPreferences();
             updateReturnKeyAppearance(attribute);
         }
         updateCandidates();
@@ -272,6 +298,9 @@ public final class KeyboardImeService extends InputMethodService
         applyTheme();
         ensureChineseEngineAlive();
         resetTransientKeyboardMode();
+        if (keyboardView != null) {
+            keyboardView.refreshPreferences();
+        }
         refreshAutoShiftFromContext(getCurrentInputConnection(), info);
         updateReturnKeyAppearance(info);
         updateCandidates();
@@ -323,6 +352,11 @@ public final class KeyboardImeService extends InputMethodService
     public void onFinishInput() {
         super.onFinishInput();
         finishAndResetComposition();
+        clearUndoChip();
+        clearAutoCorrectUndo();
+        suppressEnglishPredictionForCurrentWord = false;
+        currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
+        richIc.clearUndoSnapshot();
         punctuationPickerVisible = false;
         hideCandidatePanel();
         resetTransientKeyboardMode();
@@ -339,54 +373,28 @@ public final class KeyboardImeService extends InputMethodService
             int candidatesEnd
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd);
-        if (handlingSelectionUpdate || !hasActiveComposition()) {
+        if (handlingSelectionUpdate) {
             return;
         }
-        long elapsedSinceMutation = SystemClock.uptimeMillis() - lastComposingMutationMs;
-        if (candidatesStart < 0) {
-            // Host editors (WeChat, Chrome, WebViews, custom EditTexts) frequently emit
-            // transient (-1, -1) selection callbacks while rapid setComposingText() calls
-            // are in flight — both on the first keystroke and mid-word as T9 preedit text
-            // changes length. Only reset when the user selects a range or after our own
-            // composing updates have settled.
-            if (newSelStart == newSelEnd && elapsedSinceMutation < COMPOSING_ACK_GRACE_MS) {
-                return;
+        if (!hasActiveComposition()) {
+            if (newSelStart != oldSelStart || newSelEnd != oldSelEnd) {
+                if (language == InputLanguage.ENGLISH && keyboardMode == KeyboardMode.LETTERS) {
+                    updateCandidates();
+                }
             }
-            handlingSelectionUpdate = true;
-            resetCompositionState();
-            handlingSelectionUpdate = false;
-            updateCandidates();
             return;
         }
-        compositionAcknowledgedByEditor = true;
-        if (newSelStart != newSelEnd) {
-            handlingSelectionUpdate = true;
-            InputConnection ic = getCurrentInputConnection();
-            if (ic != null) {
-                ic.finishComposingText();
-            }
-            resetCompositionState();
-            handlingSelectionUpdate = false;
-            updateCandidates();
+        if (!richIc.shouldResetOnSelectionUpdate(
+                newSelStart, newSelEnd, candidatesStart, candidatesEnd, SystemClock.uptimeMillis())) {
             return;
         }
-        boolean cursorBeforeComposing = newSelStart < candidatesStart;
-        boolean cursorAfterComposing = newSelStart > candidatesEnd;
-        // During rapid 9-key typing, an async callback can briefly report a stale
-        // candidatesEnd smaller than newSelStart when composing text just grew.
-        if (cursorAfterComposing && elapsedSinceMutation < COMPOSING_OUTSIDE_GRACE_MS) {
-            return;
+        handlingSelectionUpdate = true;
+        if (candidatesStart >= 0) {
+            richIc.finishComposingText(getCurrentInputConnection());
         }
-        if (cursorBeforeComposing || cursorAfterComposing) {
-            handlingSelectionUpdate = true;
-            InputConnection ic = getCurrentInputConnection();
-            if (ic != null) {
-                ic.finishComposingText();
-            }
-            resetCompositionState();
-            handlingSelectionUpdate = false;
-            updateCandidates();
-        }
+        resetCompositionState();
+        handlingSelectionUpdate = false;
+        updateCandidates();
     }
 
     @Override
@@ -528,12 +536,129 @@ public final class KeyboardImeService extends InputMethodService
         if (ic == null || delta == 0) {
             return;
         }
+        clearUndoChip();
+        clearAutoCorrectUndo();
         int steps = Math.min(8, Math.abs(delta));
         int keyCode = delta > 0 ? KeyEvent.KEYCODE_DPAD_RIGHT : KeyEvent.KEYCODE_DPAD_LEFT;
         for (int i = 0; i < steps; i++) {
-            sendSoftKey(ic, keyCode);
+            richIc.sendSoftKey(ic, keyCode);
         }
         refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+        updateCandidates();
+    }
+
+    @Override
+    public void onDeleteWord() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        clearAutoCorrectUndo();
+        clearUndoChip();
+        hidePunctuationPicker();
+        ensureChineseEngineAlive();
+        if (hasActiveComposition()) {
+            resetCompositionState();
+            richIc.clearComposingText(ic);
+            refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+            updateCandidates();
+            return;
+        }
+        String deleted = richIc.deleteWordBeforeCursor(ic);
+        if (!deleted.isEmpty()) {
+            showUndoDeleteChip(deleted);
+        }
+        suppressEnglishPredictionForCurrentWord = false;
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+        updateCandidates();
+    }
+
+    @Override
+    public void onAlternativeCommit(String text) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || text == null || text.isEmpty()) {
+            return;
+        }
+        clearUndoChip();
+        clearAutoCorrectUndo();
+        hidePunctuationPicker();
+        if (hasActiveComposition()) {
+            commitPendingComposition(ic);
+        }
+        richIc.commitText(ic, text);
+        if (PunctuationPairs.isWrapPair(text)) {
+            richIc.sendSoftKey(ic, KeyEvent.KEYCODE_DPAD_LEFT);
+        }
+        if (keyboardView != null) {
+            keyboardView.consumeLetterShift();
+        }
+        suppressEnglishPredictionForCurrentWord = false;
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+        updateCandidates();
+    }
+
+    @Override
+    public void onTemporarySymbolCommit(String output) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || output == null || output.isEmpty()) {
+            return;
+        }
+        clearUndoChip();
+        hidePunctuationPicker();
+        if (hasActiveComposition()) {
+            commitPendingComposition(ic);
+        }
+        keyboardMode = KeyboardMode.LETTERS;
+        if (language == InputLanguage.ENGLISH
+                && isWordEndingPunctuation(output)
+                && tryApplyEnglishAutoCorrect(ic, output)) {
+            refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+            updateCandidates();
+            return;
+        }
+        clearAutoCorrectUndo();
+        richIc.commitText(ic, output);
+        if (PunctuationPairs.isWrapPair(output)) {
+            richIc.sendSoftKey(ic, KeyEvent.KEYCODE_DPAD_LEFT);
+        }
+        suppressEnglishPredictionForCurrentWord = false;
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+        updateCandidates();
+    }
+
+    @Override
+    public void onEnglishSuggestion(String text, boolean isRawWord) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || text == null || text.isEmpty()) {
+            return;
+        }
+        clearUndoChip();
+        clearAutoCorrectUndo();
+        String raw = currentEnglishPrediction.rawWord;
+        if (isRawWord) {
+            richIc.commitText(ic, " ");
+            if (learningAllowed && englishPredictor != null && !raw.isEmpty()) {
+                englishPredictor.recordWord(raw);
+            }
+        } else if (!raw.isEmpty()) {
+            CharSequence before = ic.getTextBeforeCursor(raw.length(), 0);
+            if (before != null && raw.contentEquals(before)) {
+                richIc.replaceCharsBeforeCursor(ic, raw.length(), text + " ");
+            } else {
+                richIc.commitText(ic, text + " ");
+            }
+            if (learningAllowed && englishPredictor != null) {
+                englishPredictor.recordWord(text);
+            }
+        } else {
+            richIc.commitText(ic, text + " ");
+        }
+        suppressEnglishPredictionForCurrentWord = false;
+        if (keyboardView != null) {
+            keyboardView.consumeLetterShift();
+        }
+        refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+        updateCandidates();
     }
 
     @Override
@@ -542,6 +667,7 @@ public final class KeyboardImeService extends InputMethodService
         if (ic == null) {
             return;
         }
+        clearUndoChip();
         ensureChineseEngineAlive();
         if (isChineseNineKeyComposing()) {
             if (t9CompositionTokens.length() > 0) {
@@ -564,11 +690,18 @@ public final class KeyboardImeService extends InputMethodService
             return;
         }
         hidePunctuationPicker();
-        CharSequence selected = ic.getSelectedText(0);
-        if (selected != null && selected.length() > 0) {
-            ic.commitText("", 1);
-        } else {
-            deleteOneCodePoint(ic);
+        if (tryRevertEnglishAutoCorrect(ic)) {
+            refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+            updateCandidates();
+            return;
+        }
+        clearAutoCorrectUndo();
+        richIc.deleteLastGrapheme(ic);
+        if (language == InputLanguage.ENGLISH) {
+            CharSequence before = ic.getTextBeforeCursor(16, 0);
+            if (EnglishPredictor.extractTrailingEnglishWord(before).isEmpty()) {
+                suppressEnglishPredictionForCurrentWord = false;
+            }
         }
         refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
         updateCandidates();
@@ -605,7 +738,7 @@ public final class KeyboardImeService extends InputMethodService
         activePinyinText = displayTextForSelectedPinyin(pinyin, digitLength);
         activeChineseCandidates = candidatesForSelectedPinyin(pinyin);
         activeChineseCandidateAnnotations = repeatAnnotation(activeChineseCandidates.size(), pinyin);
-        ic.setComposingText(t9ComposingDisplayText(), 1);
+        richIc.setComposingText(ic, t9ComposingDisplayText());
         updateCandidates();
     }
 
@@ -624,16 +757,32 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     private void handleCharacter(InputConnection ic, String output) {
+        clearUndoChip();
         ensureChineseEngineAlive();
         if (punctuationPickerVisible && PUNCTUATION_CANDIDATES.contains(output)) {
+            clearAutoCorrectUndo();
             commitPunctuationCandidate(ic, output);
             return;
         }
         hidePunctuationPicker();
+        if (keyboardMode == KeyboardMode.EMOJI) {
+            clearAutoCorrectUndo();
+            if (hasActiveComposition()) {
+                commitPendingComposition(ic);
+            }
+            richIc.commitText(ic, output);
+            if (learningAllowed && emojiHistoryStore != null) {
+                emojiHistoryStore.record(output);
+            }
+            refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+            updateCandidates();
+            return;
+        }
         if (language == InputLanguage.CHINESE
                 && chineseKeyboardLayout == ChineseKeyboardLayout.NINE_KEY
                 && keyboardMode == KeyboardMode.LETTERS
                 && isNineKeyPinyinDigit(output)) {
+            clearAutoCorrectUndo();
             markComposingMutation(!hasActiveComposition());
             clearSelectedT9Pinyin();
             if (chineseInputEngine != null) {
@@ -649,13 +798,16 @@ public final class KeyboardImeService extends InputMethodService
                 && chineseKeyboardLayout == ChineseKeyboardLayout.NINE_KEY
                 && keyboardMode == KeyboardMode.LETTERS
                 && "1".equals(output)) {
+            clearAutoCorrectUndo();
             commitPendingComposition(ic);
-            ic.commitText("，", 1);
+            richIc.commitText(ic, "，");
+            updateCandidates();
             return;
         }
         if (language == InputLanguage.CHINESE
                 && keyboardMode == KeyboardMode.LETTERS
                 && isAsciiLetter(output)) {
+            clearAutoCorrectUndo();
             char c = output.charAt(0);
             // In Chinese 26-key mode, uppercase letters (Shift / Shift-chord / Caps Lock)
             // commit Latin uppercase directly, matching iOS mixed Chinese-English typing.
@@ -663,8 +815,9 @@ public final class KeyboardImeService extends InputMethodService
                 if (hasActiveComposition()) {
                     commitPendingComposition(ic);
                 }
-                ic.commitText(output, 1);
+                richIc.commitText(ic, output);
                 keyboardView.consumeLetterShift();
+                updateCandidates();
                 return;
             }
             markComposingMutation(!hasActiveComposition());
@@ -679,12 +832,29 @@ public final class KeyboardImeService extends InputMethodService
         if (hasActiveComposition()) {
             commitPendingComposition(ic);
         }
-        ic.commitText(output, 1);
+        if (language == InputLanguage.ENGLISH
+                && isWordEndingPunctuation(output)
+                && tryApplyEnglishAutoCorrect(ic, output)) {
+            keyboardView.consumeLetterShift();
+            refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+            updateCandidates();
+            return;
+        }
+        clearAutoCorrectUndo();
+        richIc.commitText(ic, output);
+        if (language == InputLanguage.ENGLISH && (isAsciiLetter(output) || "'".equals(output))) {
+            suppressEnglishPredictionForCurrentWord = false;
+        } else {
+            suppressEnglishPredictionForCurrentWord = false;
+        }
         keyboardView.consumeLetterShift();
         refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+        updateCandidates();
     }
 
     private void handleReturn(InputConnection ic) {
+        clearUndoChip();
+        clearAutoCorrectUndo();
         hidePunctuationPicker();
         if (commitFirstCandidate(ic)) {
             return;
@@ -692,28 +862,38 @@ public final class KeyboardImeService extends InputMethodService
         if (editorPolicy.performEditorAction) {
             ic.performEditorAction(editorPolicy.editorAction);
         } else {
-            sendSoftKey(ic, KeyEvent.KEYCODE_ENTER);
+            richIc.sendSoftKey(ic, KeyEvent.KEYCODE_ENTER);
         }
+        suppressEnglishPredictionForCurrentWord = false;
         refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+        updateCandidates();
     }
 
     private void handleSpace(InputConnection ic) {
+        clearUndoChip();
         hidePunctuationPicker();
         if (commitFirstCandidate(ic)) {
             return;
         }
+        if (language == InputLanguage.ENGLISH
+                && !suppressCandidates
+                && tryApplyEnglishAutoCorrect(ic, " ")) {
+            refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+            updateCandidates();
+            return;
+        }
+        clearAutoCorrectUndo();
+        suppressEnglishPredictionForCurrentWord = false;
         CharSequence before = ic.getTextBeforeCursor(2, 0);
         if (language == InputLanguage.ENGLISH
                 && !suppressCandidates
                 && shouldInsertDoubleSpacePeriod(before)) {
-            ic.beginBatchEdit();
-            deleteOneCodePoint(ic);
-            ic.commitText(". ", 1);
-            ic.endBatchEdit();
+            richIc.replaceCharsBeforeCursor(ic, 1, ". ");
         } else {
-            ic.commitText(" ", 1);
+            richIc.commitText(ic, " ");
         }
         refreshAutoShiftFromContext(ic, getCurrentInputEditorInfo());
+        updateCandidates();
     }
 
     private void handleSeparator(InputConnection ic) {
@@ -1049,7 +1229,7 @@ public final class KeyboardImeService extends InputMethodService
 
     private void finishCommittedChineseText() {
         shouldAutoShift = false;
-        compositionAcknowledgedByEditor = false;
+        richIc.resetComposingTracking();
         clearT9State();
         if (keyboardView != null) {
             keyboardView.setAutoShift(false);
@@ -1064,31 +1244,24 @@ public final class KeyboardImeService extends InputMethodService
                 t9PinyinResult = T9PinyinDecoder.EMPTY;
                 activeChineseCandidates = Collections.emptyList();
                 activeChineseCandidateAnnotations = Collections.emptyList();
-                compositionAcknowledgedByEditor = false;
-                ic.setComposingText("", 1);
-                ic.finishComposingText();
+                richIc.clearComposingText(ic);
             } else if (t9CompositionTokens.length() == 0) {
                 activePinyinText = "";
                 t9PinyinResult = T9PinyinDecoder.EMPTY;
                 activeChineseCandidates = Collections.emptyList();
                 activeChineseCandidateAnnotations = Collections.emptyList();
-                lastComposingMutationMs = SystemClock.uptimeMillis();
-                ic.setComposingText(t9ComposingDisplayText(), 1);
+                richIc.setComposingText(ic, t9ComposingDisplayText());
             } else {
                 recalculateT9State();
-                lastComposingMutationMs = SystemClock.uptimeMillis();
-                ic.setComposingText(t9ComposingDisplayText(), 1);
+                richIc.setComposingText(ic, t9ComposingDisplayText());
             }
             updateCandidates();
             return;
         }
         if (chineseInputEngine == null || !chineseInputEngine.hasComposition()) {
-            compositionAcknowledgedByEditor = false;
-            ic.setComposingText("", 1);
-            ic.finishComposingText();
+            richIc.clearComposingText(ic);
         } else {
-            lastComposingMutationMs = SystemClock.uptimeMillis();
-            ic.setComposingText(chineseInputEngine.preedit(), 1);
+            richIc.setComposingText(ic, chineseInputEngine.preedit());
         }
         updateCandidates();
     }
@@ -1133,29 +1306,51 @@ public final class KeyboardImeService extends InputMethodService
         hideCandidatePanel();
         keyboardMode = mode;
         if (keyboardView != null) {
+            if (mode == KeyboardMode.EMOJI && emojiHistoryStore != null) {
+                keyboardView.setRecentEmojis(emojiHistoryStore.recentEmojis());
+            }
             keyboardView.setMode(mode);
         }
+        updateDynamicHitTargets(getCurrentInputConnection());
     }
 
     private void updateCandidates() {
         adoptPendingRimeIfIdle();
+        InputConnection ic = getCurrentInputConnection();
         if (keyboardView != null) {
             keyboardView.setComposing(isChineseNineKeyComposing());
         }
+        updateDynamicHitTargets(ic);
         if (candidateStripView != null) {
             if (suppressCandidates) {
+                currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
                 candidateStripView.setReserveSpaceWhenEmpty(false);
                 candidateStripView.setCandidates(Collections.emptyList(), "");
                 hideCandidatePanel();
                 return;
             }
             candidateStripView.setReserveSpaceWhenEmpty(shouldReserveCandidateStrip());
+            if (undoChipVisible && richIc.hasUndoSnapshot()) {
+                hideCandidatePanel();
+                candidateStripView.setUndoDeleteAction(formatUndoDeleteLabel(undoChipDeletedText), () -> {
+                    InputConnection currentIc = getCurrentInputConnection();
+                    clearUndoChip();
+                    if (currentIc != null) {
+                        richIc.undoLastDelete(currentIc);
+                        refreshAutoShiftFromContext(currentIc, getCurrentInputEditorInfo());
+                    }
+                    updateCandidates();
+                });
+                return;
+            }
             if (punctuationPickerVisible) {
+                currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
                 candidateStripView.setPunctuationCandidates(PUNCTUATION_STRIP_CANDIDATES);
                 updateExpandedCandidatePanel();
                 return;
             }
             if (isChineseNineKeyComposing()) {
+                currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
                 candidateStripView.setCandidateRows(
                         orderedT9PinyinCandidates(),
                         activeChineseCandidates,
@@ -1163,6 +1358,23 @@ public final class KeyboardImeService extends InputMethodService
                 updateExpandedCandidatePanel();
                 return;
             }
+            if (language == InputLanguage.ENGLISH) {
+                hideCandidatePanel();
+                refreshEnglishPrediction(ic);
+                if (!currentEnglishPrediction.isEmpty()) {
+                    boolean autoCorrectHighlight = preferences != null
+                            && preferences.isEnglishAutoCorrectEnabled()
+                            && currentEnglishPrediction.autoCorrectPrimary;
+                    candidateStripView.setEnglishPredictions(
+                            currentEnglishPrediction.rawWord,
+                            currentEnglishPrediction.suggestions,
+                            autoCorrectHighlight);
+                } else {
+                    candidateStripView.setCandidates(Collections.emptyList(), "");
+                }
+                return;
+            }
+            currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
             String composing = language == InputLanguage.CHINESE
                     && chineseInputEngine != null
                     && chineseInputEngine.hasComposition()
@@ -1231,10 +1443,18 @@ public final class KeyboardImeService extends InputMethodService
     }
 
     private boolean shouldReserveCandidateStrip() {
-        // Always reserve the candidate strip in Chinese (both 9-key and 26-key) so
-        // the keyboard never jumps vertically when typing starts/ends.
-        return punctuationPickerVisible
-                || (language == InputLanguage.CHINESE && keyboardMode != KeyboardMode.EMOJI);
+        if (suppressCandidates || keyboardMode == KeyboardMode.EMOJI) {
+            return false;
+        }
+        if (punctuationPickerVisible || undoChipVisible) {
+            return true;
+        }
+        if (language == InputLanguage.CHINESE) {
+            return true;
+        }
+        return language == InputLanguage.ENGLISH
+                && preferences != null
+                && preferences.isEnglishPredictionEnabled();
     }
 
     private void hidePunctuationPicker() {
@@ -1250,7 +1470,7 @@ public final class KeyboardImeService extends InputMethodService
         ic.commitText(text, 1);
         ic.endBatchEdit();
         if (PunctuationPairs.isWrapPair(text)) {
-            sendSoftKey(ic, KeyEvent.KEYCODE_DPAD_LEFT);
+            richIc.sendSoftKey(ic, KeyEvent.KEYCODE_DPAD_LEFT);
         }
         resetPunctuationCycle();
         shouldAutoShift = false;
@@ -1402,14 +1622,25 @@ public final class KeyboardImeService extends InputMethodService
                             learningAllowed);
             boolean promoteAbbreviation = shouldPromoteT9AbbreviationCandidates(
                     engineCandidates, engineAnnotations, abbreviationCandidates);
+            List<String> hybridCandidates = new ArrayList<>();
+            List<String> hybridAnnotations = new ArrayList<>();
+            buildHybridStitchedT9Candidates(
+                    t9CompositionTokens.toString().replace("'", ""),
+                    engineCandidates,
+                    engineAnnotations,
+                    hybridCandidates,
+                    hybridAnnotations);
             activePinyinText = t9PinyinResult.bestDisplayText;
             activeChineseCandidates = mergeT9Candidates(
                     customNineKey,
+                    hybridCandidates,
                     engineCandidates,
                     abbreviationCandidates,
                     promoteAbbreviation);
             activeChineseCandidateAnnotations = mergeT9CandidateAnnotations(
                     customNineKey,
+                    hybridCandidates,
+                    hybridAnnotations,
                     engineCandidates,
                     engineAnnotations,
                     abbreviationCandidates,
@@ -1420,8 +1651,72 @@ public final class KeyboardImeService extends InputMethodService
         }
     }
 
+    /**
+     * When Rime matches a leading prefix (e.g. {@code 64426} → 你好) while trailing digits
+     * remain unconsumed (e.g. {@code 35} → 大家/点击 abbreviation), stitches the prefix with
+     * top O(1) tail abbreviations so continuous long-sentence 9-key typing never stalls.
+     */
+    private void buildHybridStitchedT9Candidates(
+            String digits,
+            List<String> engineCandidates,
+            List<String> engineAnnotations,
+            List<String> outCandidates,
+            List<String> outAnnotations) {
+        if (localPinyinEngine == null
+                || digits == null
+                || digits.length() < 4
+                || engineCandidates == null
+                || engineCandidates.isEmpty()) {
+            return;
+        }
+        String topCand = engineCandidates.get(0);
+        if (topCand == null || topCand.isEmpty() || topCand.matches("[0-9']+")) {
+            return;
+        }
+        String topAnn = (engineAnnotations != null && !engineAnnotations.isEmpty())
+                ? normalizeCandidateAnnotation(engineAnnotations.get(0))
+                : "";
+        if (topAnn.isEmpty()) {
+            topAnn = localPinyinEngine.pinyinPrefixForCandidateMatchingDigits(topCand, digits);
+        }
+        if (topAnn.isEmpty()) {
+            return;
+        }
+        int matchedDigits = T9PinyinDecoder.digitsForPinyin(topAnn).length();
+        if (matchedDigits <= 0 || matchedDigits >= digits.length()) {
+            return;
+        }
+        String tailDigits = digits.substring(matchedDigits);
+        if (tailDigits.length() < 2) {
+            return;
+        }
+        List<String> tailAbbrevs = localPinyinEngine.abbreviationCandidatesForNineKey(
+                tailDigits, learningAllowed);
+        if (tailAbbrevs == null || tailAbbrevs.isEmpty()) {
+            return;
+        }
+        int limit = Math.min(MAX_T9_HYBRID_STITCHES, tailAbbrevs.size());
+        for (int i = 0; i < limit; i++) {
+            String tail = tailAbbrevs.get(i);
+            if (tail == null || tail.isEmpty()) {
+                continue;
+            }
+            String stitched = topCand + tail;
+            if (outCandidates.contains(stitched)) {
+                continue;
+            }
+            String tailAnn = localPinyinEngine.pinyinForCandidateMatchingAbbreviationDigits(tail, tailDigits);
+            if (tailAnn.isEmpty()) {
+                tailAnn = T9AbbreviationDecoder.preferredDisplayForDigits(tailDigits);
+            }
+            outCandidates.add(stitched);
+            outAnnotations.add((topAnn + " " + tailAnn).trim());
+        }
+    }
+
     private List<String> mergeT9Candidates(
             List<String> customCandidates,
+            List<String> hybridCandidates,
             List<String> engineCandidates,
             List<String> abbreviationCandidates,
             boolean promoteAbbreviation) {
@@ -1430,6 +1725,7 @@ public final class KeyboardImeService extends InputMethodService
         if (promoteAbbreviation) {
             appendT9Candidates(merged, abbreviationCandidates);
         }
+        appendT9Candidates(merged, hybridCandidates);
         appendT9Candidates(merged, engineCandidates);
         if (!promoteAbbreviation) {
             appendT9Candidates(merged, abbreviationCandidates);
@@ -1442,6 +1738,8 @@ public final class KeyboardImeService extends InputMethodService
 
     private List<String> mergeT9CandidateAnnotations(
             List<String> customCandidates,
+            List<String> hybridCandidates,
+            List<String> hybridAnnotations,
             List<String> engineCandidates,
             List<String> annotations,
             List<String> abbreviationCandidates,
@@ -1463,6 +1761,18 @@ public final class KeyboardImeService extends InputMethodService
                     mergedCandidates,
                     mergedAnnotations,
                     digits);
+        }
+        if (hybridCandidates != null) {
+            for (int i = 0; i < hybridCandidates.size(); i++) {
+                String candidate = hybridCandidates.get(i);
+                if (candidate != null && !candidate.isEmpty() && !mergedCandidates.contains(candidate)) {
+                    mergedCandidates.add(candidate);
+                    String ann = hybridAnnotations != null && i < hybridAnnotations.size()
+                            ? hybridAnnotations.get(i)
+                            : "";
+                    mergedAnnotations.add(normalizeCandidateAnnotation(ann));
+                }
+            }
         }
         int fallbackLookups = 0;
         if (engineCandidates != null) {
@@ -1916,16 +2226,8 @@ public final class KeyboardImeService extends InputMethodService
         if (chineseInputEngine == null) {
             return;
         }
-        chineseInputEngine.reset();
         chineseInputEngine.setLayout(chineseKeyboardLayout);
-        for (int i = 0; i < t9CompositionTokens.length(); i++) {
-            char c = t9CompositionTokens.charAt(i);
-            if (c >= '2' && c <= '9') {
-                chineseInputEngine.appendNineKeyDigit(String.valueOf(c));
-            } else if (c == '\'') {
-                chineseInputEngine.appendSeparator();
-            }
-        }
+        chineseInputEngine.replaceNineKeyTokens(t9CompositionTokens.toString());
     }
 
     private void removeLastSelectedT9TextCodePoint() {
@@ -1938,15 +2240,17 @@ public final class KeyboardImeService extends InputMethodService
 
     private void markComposingMutation(boolean startingFresh) {
         if (startingFresh) {
-            compositionAcknowledgedByEditor = false;
+            richIc.markComposingStarting();
+        } else {
+            richIc.touchComposingMutation();
         }
-        lastComposingMutationMs = SystemClock.uptimeMillis();
     }
 
     private void ensureChineseEngineAlive() {
         if (chineseInputEngine instanceof RimeChineseInputEngine && !chineseInputEngine.isReady()) {
             // Rime was finalized (e.g., Clear Local Data in MainActivity). Immediately fall
             // back to the lightweight engine and trigger async redeploy off the UI thread.
+            chineseInputEngine.setUpdateListener(null);
             chineseInputEngine = new LegacyPinyinInputEngine(this);
             chineseInputEngine.setLayout(chineseKeyboardLayout);
             chineseInputEngine.setLearningAllowed(learningAllowed);
@@ -1963,7 +2267,7 @@ public final class KeyboardImeService extends InputMethodService
         }
         rimeLoadStarted = true;
         rimeLoadEpoch = targetEpoch;
-        PinyinEngine.rimeExecutor().execute(() -> {
+        RimeEngineActor.getInstance().post(() -> {
             final RimeChineseInputEngine rime = RimeChineseInputEngine.create(getApplicationContext());
             if (rime == null) {
                 mainHandler.post(() -> {
@@ -1995,10 +2299,167 @@ public final class KeyboardImeService extends InputMethodService
             startRimeLoad();
             return;
         }
+        if (chineseInputEngine != null) {
+            chineseInputEngine.setUpdateListener(null);
+        }
+        pendingRime.setUpdateListener(this::onChineseEngineSnapshotUpdated);
         pendingRime.setLayout(chineseKeyboardLayout);
         pendingRime.setLearningAllowed(learningAllowed);
         chineseInputEngine = pendingRime;
         pendingRime = null;
+    }
+
+    private void onChineseEngineSnapshotUpdated() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        commitPendingEngineText(ic);
+        if (hasActiveComposition()) {
+            syncComposition(ic);
+        } else {
+            updateCandidates();
+        }
+    }
+
+    private void refreshEnglishPrediction(InputConnection ic) {
+        if (englishPredictor == null
+                || suppressCandidates
+                || keyboardMode != KeyboardMode.LETTERS
+                || suppressEnglishPredictionForCurrentWord
+                || (preferences != null && !preferences.isEnglishPredictionEnabled())) {
+            currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
+            return;
+        }
+        CharSequence before = ic == null ? null : ic.getTextBeforeCursor(40, 0);
+        String word = EnglishPredictor.extractTrailingEnglishWord(before);
+        if (word.isEmpty()) {
+            suppressEnglishPredictionForCurrentWord = false;
+            currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
+            return;
+        }
+        currentEnglishPrediction = englishPredictor.predict(word);
+    }
+
+    private boolean tryApplyEnglishAutoCorrect(InputConnection ic, String suffix) {
+        if (ic == null
+                || suppressCandidates
+                || suppressEnglishPredictionForCurrentWord
+                || preferences == null
+                || !preferences.isEnglishAutoCorrectEnabled()) {
+            return false;
+        }
+        if (currentEnglishPrediction.isEmpty() || !currentEnglishPrediction.autoCorrectPrimary) {
+            refreshEnglishPrediction(ic);
+        }
+        if (currentEnglishPrediction.isEmpty() || !currentEnglishPrediction.autoCorrectPrimary) {
+            return false;
+        }
+        String raw = currentEnglishPrediction.rawWord;
+        String replacement = currentEnglishPrediction.primarySuggestion();
+        if (raw.isEmpty() || replacement.isEmpty() || raw.equals(replacement)) {
+            return false;
+        }
+        CharSequence before = ic.getTextBeforeCursor(raw.length(), 0);
+        if (before == null || !raw.contentEquals(before)) {
+            return false;
+        }
+        String safeSuffix = suffix == null ? "" : suffix;
+        richIc.replaceCharsBeforeCursor(ic, raw.length(), replacement + safeSuffix);
+        lastAutoCorrectedFrom = raw;
+        lastAutoCorrectedTo = replacement;
+        lastAutoCorrectedSuffix = safeSuffix;
+        currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
+        if (learningAllowed && englishPredictor != null) {
+            englishPredictor.recordWord(replacement);
+        }
+        return true;
+    }
+
+    private boolean tryRevertEnglishAutoCorrect(InputConnection ic) {
+        if (ic == null || lastAutoCorrectedTo.isEmpty()) {
+            return false;
+        }
+        String committed = lastAutoCorrectedTo + lastAutoCorrectedSuffix;
+        CharSequence before = ic.getTextBeforeCursor(committed.length(), 0);
+        if (before == null || !committed.contentEquals(before)) {
+            return false;
+        }
+        String original = lastAutoCorrectedFrom;
+        clearAutoCorrectUndo();
+        richIc.replaceCharsBeforeCursor(ic, committed.length(), original);
+        suppressEnglishPredictionForCurrentWord = true;
+        currentEnglishPrediction = EnglishPredictor.Prediction.EMPTY;
+        return true;
+    }
+
+    private void clearAutoCorrectUndo() {
+        lastAutoCorrectedFrom = "";
+        lastAutoCorrectedTo = "";
+        lastAutoCorrectedSuffix = "";
+    }
+
+    private void showUndoDeleteChip(String deleted) {
+        if (deleted == null || deleted.isEmpty()) {
+            return;
+        }
+        undoChipVisible = true;
+        undoChipDeletedText = deleted;
+    }
+
+    private void clearUndoChip() {
+        undoChipVisible = false;
+        undoChipDeletedText = "";
+    }
+
+    private String formatUndoDeleteLabel(String deleted) {
+        String compact = deleted == null ? "" : deleted.trim();
+        if (compact.isEmpty()) {
+            compact = deleted == null ? "" : deleted;
+        }
+        if (compact.length() > 10) {
+            compact = compact.substring(0, 10) + "…";
+        }
+        if (language == InputLanguage.CHINESE) {
+            return "撤销删除 “" + compact + "”";
+        }
+        return "Undo \u201C" + compact + "\u201D";
+    }
+
+    private void updateDynamicHitTargets(InputConnection ic) {
+        if (keyboardView == null) {
+            return;
+        }
+        if ((preferences != null && !preferences.isDynamicHitTargetEnabled())
+                || keyboardMode != KeyboardMode.LETTERS) {
+            keyboardView.setDynamicHitBiases(null);
+            return;
+        }
+        if (language == InputLanguage.CHINESE
+                && chineseKeyboardLayout == ChineseKeyboardLayout.QWERTY) {
+            String prefix = chineseInputEngine != null && chineseInputEngine.hasComposition()
+                    ? chineseInputEngine.preedit()
+                    : "";
+            keyboardView.setDynamicHitBiases(
+                    DynamicHitTarget.nextLetterBiases(InputLanguage.CHINESE, prefix));
+            return;
+        }
+        if (language == InputLanguage.ENGLISH && !suppressCandidates) {
+            CharSequence before = ic == null ? null : ic.getTextBeforeCursor(16, 0);
+            String word = EnglishPredictor.extractTrailingEnglishWord(before);
+            keyboardView.setDynamicHitBiases(
+                    DynamicHitTarget.nextLetterBiases(InputLanguage.ENGLISH, word));
+            return;
+        }
+        keyboardView.setDynamicHitBiases(null);
+    }
+
+    private boolean isWordEndingPunctuation(String output) {
+        if (output == null || output.length() != 1) {
+            return false;
+        }
+        char c = output.charAt(0);
+        return c == ',' || c == '.' || c == '!' || c == '?' || c == ';' || c == ':';
     }
 
     private void applyEditorPolicy(EditorInfo info) {
@@ -2018,13 +2479,13 @@ public final class KeyboardImeService extends InputMethodService
     private void finishAndResetComposition() {
         InputConnection ic = getCurrentInputConnection();
         if (ic != null && hasActiveComposition()) {
-            ic.finishComposingText();
+            richIc.finishComposingText(ic);
         }
         resetCompositionState();
     }
 
     private void resetCompositionState() {
-        compositionAcknowledgedByEditor = false;
+        richIc.resetComposingTracking();
         if (chineseInputEngine != null) {
             chineseInputEngine.reset();
         }
@@ -2039,17 +2500,6 @@ public final class KeyboardImeService extends InputMethodService
     private boolean hasActiveComposition() {
         return isChineseNineKeyComposing()
                 || (chineseInputEngine != null && chineseInputEngine.hasComposition());
-    }
-
-    private void sendSoftKey(InputConnection ic, int keyCode) {
-        long now = SystemClock.uptimeMillis();
-        int flags = KeyEvent.FLAG_SOFT_KEYBOARD | KeyEvent.FLAG_KEEP_TOUCH_MODE;
-        ic.sendKeyEvent(new KeyEvent(
-                now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
-                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags));
-        ic.sendKeyEvent(new KeyEvent(
-                now, now, KeyEvent.ACTION_UP, keyCode, 0, 0,
-                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags));
     }
 
     private void applyTheme() {
@@ -2140,14 +2590,6 @@ public final class KeyboardImeService extends InputMethodService
         }
         if (imm != null) {
             imm.showInputMethodPicker();
-        }
-    }
-
-    private void deleteOneCodePoint(InputConnection ic) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            ic.deleteSurroundingTextInCodePoints(1, 0);
-        } else {
-            ic.deleteSurroundingText(1, 0);
         }
     }
 

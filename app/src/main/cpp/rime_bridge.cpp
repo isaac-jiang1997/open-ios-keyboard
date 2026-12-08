@@ -236,6 +236,17 @@ Java_dev_openkeyboard_ioskeyboard_RimeNativeBridge_nativeProcessKey(
     return snapshot_array(env, take_commit());
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_openkeyboard_ioskeyboard_RimeNativeBridge_nativeFeedKey(
+        JNIEnv* env, jclass, jint key_code) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!ensure_session()) {
+        return env->NewStringUTF("");
+    }
+    g_rime->process_key(g_session, static_cast<int>(key_code), 0);
+    return utf8_to_jstring(env, take_commit());
+}
+
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_dev_openkeyboard_ioskeyboard_RimeNativeBridge_nativeSelectCandidate(
         JNIEnv* env, jclass, jint index) {
