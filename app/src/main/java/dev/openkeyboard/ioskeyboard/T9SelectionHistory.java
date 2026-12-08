@@ -1,11 +1,23 @@
 package dev.openkeyboard.ioskeyboard;
 
 /**
- * Helpers for T9 selected-syllable history. After a character is chosen, backspace
- * should restore that syllable's digits instead of dropping both the character
- * and the pinyin.
+ * Helpers for T9 selected-syllable history. After a character or phrase segment is chosen,
+ * backspace should restore that segment's exact digits instead of dropping both the text
+ * and the pinyin or desynchronizing multi-character selections.
  */
 final class T9SelectionHistory {
+    static final class Segment {
+        final String text;
+        final String pinyin;
+        final String rawTokens;
+
+        Segment(String text, String pinyin, String rawTokens) {
+            this.text = text == null ? "" : text;
+            this.pinyin = pinyin == null ? "" : pinyin;
+            this.rawTokens = rawTokens == null ? "" : rawTokens;
+        }
+    }
+
     private T9SelectionHistory() {
     }
 
@@ -34,5 +46,29 @@ final class T9SelectionHistory {
             return digits;
         }
         return digits + tokens;
+    }
+
+    static String prependRawTokens(String remainingTokens, String restoredTokens) {
+        if (restoredTokens == null || restoredTokens.isEmpty()) {
+            return remainingTokens == null ? "" : remainingTokens;
+        }
+        if (remainingTokens == null || remainingTokens.isEmpty()) {
+            return restoredTokens;
+        }
+        return restoredTokens + remainingTokens;
+    }
+
+    static int countDigits(String value) {
+        if (value == null || value.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c >= '2' && c <= '9') {
+                count++;
+            }
+        }
+        return count;
     }
 }

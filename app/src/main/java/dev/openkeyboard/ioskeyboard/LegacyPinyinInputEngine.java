@@ -77,6 +77,13 @@ final class LegacyPinyinInputEngine implements ChineseInputEngine {
     }
 
     @Override
+    public void appendSeparator() {
+        if (composing.length() > 0 && composing.charAt(composing.length() - 1) != '\'') {
+            composing.append('\'');
+        }
+    }
+
+    @Override
     public String consumePendingCommit() {
         return "";
     }
@@ -91,27 +98,27 @@ final class LegacyPinyinInputEngine implements ChineseInputEngine {
     }
 
     @Override
-    public String commitCandidate(String text) {
+    public SelectionResult selectCandidate(String text) {
         if (text == null || text.isEmpty()) {
-            return commitRaw();
+            return new SelectionResult(commitRaw(), false);
         }
         if (learningAllowed) {
             pinyinEngine.recordSelection(composing.toString(), text);
         }
         reset();
-        return text;
+        return new SelectionResult(text, false);
     }
 
     @Override
-    public String commitBestCandidateOrRaw() {
+    public SelectionResult selectBestCandidateOrRaw() {
         if (composing.length() == 0) {
-            return "";
+            return SelectionResult.EMPTY;
         }
         List<String> currentCandidates = candidates();
         if (currentCandidates.isEmpty()) {
-            return commitRaw();
+            return new SelectionResult(commitRaw(), false);
         }
-        return commitCandidate(currentCandidates.get(0));
+        return selectCandidate(currentCandidates.get(0));
     }
 
     @Override

@@ -30,6 +30,12 @@ final class PinyinEngine {
         return thread;
     });
 
+    private static final Executor RIME_LOAD_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "rime-load");
+        thread.setDaemon(true);
+        return thread;
+    });
+
     private static volatile PinyinEngine instance;
 
     private volatile Map<String, List<String>> dictionary = new HashMap<>();
@@ -40,6 +46,10 @@ final class PinyinEngine {
 
     static Executor loadExecutor() {
         return LOAD_EXECUTOR;
+    }
+
+    static Executor rimeExecutor() {
+        return RIME_LOAD_EXECUTOR;
     }
 
     static PinyinEngine getInstance(Context context) {
@@ -57,7 +67,7 @@ final class PinyinEngine {
     }
 
     private PinyinEngine(Context context) {
-        userDictionaryStore = new UserDictionaryStore(context);
+        userDictionaryStore = UserDictionaryStore.getInstance(context);
         final Context appContext = context.getApplicationContext();
         LOAD_EXECUTOR.execute(() -> {
             load(appContext);
@@ -211,6 +221,33 @@ final class PinyinEngine {
         return "";
     }
 
+    List<String> customPhrasesFor(String rawPinyin) {
+        String normalized = normalize(rawPinyin);
+        if (normalized.isEmpty()) {
+            return Collections.emptyList();
+        }
+        String compact = normalized.replace("'", "");
+        List<String> exact = userDictionaryStore.customPhrasesFor(compact);
+        if (!exact.isEmpty() || compact.equals(normalized)) {
+            return exact;
+        }
+        return userDictionaryStore.customPhrasesFor(normalized);
+    }
+
+    List<String> customPhrasesForNineKey(String rawDigits) {
+        String digits = normalizeDigits(rawDigits);
+        if (digits.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> result = new ArrayList<>();
+        for (String pinyin : userDictionaryStore.customPinyinKeysStartingWith("")) {
+            if (nineKeySequenceFor(pinyin).equals(digits)) {
+                appendUnique(result, userDictionaryStore.customPhrasesFor(pinyin));
+            }
+        }
+        return result;
+    }
+
     void recordSelection(String rawPinyin, String candidate) {
         userDictionaryStore.recordSelection(rawPinyin, candidate);
     }
@@ -276,23 +313,31 @@ final class PinyinEngine {
     }
 
     List<String> prioritizeBySelectionFrequency(String rawPinyin, List<String> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            return Collections.emptyList();
+        }
         String pinyin = normalize(rawPinyin);
-        if (pinyin.isEmpty() || candidates == null || candidates.isEmpty()) {
-            return candidates == null
-                    ? Collections.emptyList()
-                    : Collections.unmodifiableList(new ArrayList<>(candidates));
+        if (pinyin.isEmpty() || !userDictionaryStore.hasSelectionHistory(pinyin)) {
+            return candidates;
         }
 
-        List<String> sorted = new ArrayList<>(candidates);
-        sorted.sort((a, b) -> {
-            int frequency = Integer.compare(
-                    userDictionaryStore.selectionCount(pinyin, b),
-                    userDictionaryStore.selectionCount(pinyin, a));
-            if (frequency != 0) {
-                return frequency;
+        // Precompute selection counts once per candidate instead of inside Comparator.
+        Map<String, Integer> scores = new HashMap<>(candidates.size() * 2);
+        boolean anyPositive = false;
+        for (String candidate : candidates) {
+            if (!scores.containsKey(candidate)) {
+                int count = userDictionaryStore.selectionCount(pinyin, candidate);
+                scores.put(candidate, count);
+                if (count > 0) {
+                    anyPositive = true;
+                }
             }
-            return 0;
-        });
+        }
+        if (!anyPositive) {
+            return candidates;
+        }
+        List<String> sorted = new ArrayList<>(candidates);
+        sorted.sort((a, b) -> Integer.compare(scores.getOrDefault(b, 0), scores.getOrDefault(a, 0)));
         return Collections.unmodifiableList(sorted);
     }
 

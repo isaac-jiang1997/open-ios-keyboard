@@ -46,7 +46,8 @@ speller:
   alphabet: "1234567890"
   delimiter: " '"
   algebra:
-    - pinyin:/abbreviation
+    - abbrev/^([a-z]).+$/$1/
+    - abbrev/^([zcs]h).+$/$1/
     - xlit/abcdefghijklmnopqrstuvwxyz/22233344455566677778889999/
 
 translator:

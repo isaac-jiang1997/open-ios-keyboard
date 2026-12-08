@@ -112,8 +112,9 @@ final class KeyHitResolver {
     }
 
     /**
-     * Thumbs land below the visual key. Shift the sample up unless the raw
-     * point is already in the upper portion of a key.
+     * Thumbs land slightly below the visual key. Leave direct inside-key hits alone
+     * so tapping near a key's bottom edge never steals taps from the row below; only
+     * apply the gentle upward bias when the raw touch lands in a vertical gap.
      */
     static float correctY(List<KeyRef> keys, float x, float y, float offsetPx) {
         if (offsetPx <= 0f || keys == null || keys.isEmpty()) {
@@ -121,14 +122,9 @@ final class KeyHitResolver {
         }
         for (int i = keys.size() - 1; i >= 0; i--) {
             KeyRef key = keys.get(i);
-            if (!key.contains(x, y)) {
-                continue;
-            }
-            float height = key.bottom - key.top;
-            if (height > 1f && y <= key.top + height * 0.72f) {
+            if (key.contains(x, y)) {
                 return y;
             }
-            break;
         }
         return y - offsetPx;
     }
@@ -167,6 +163,40 @@ final class KeyHitResolver {
             default:
                 return true;
         }
+    }
+
+    /**
+     * WYSIWYG release resolution:
+     * - If the pointer never broke hysteresis away from {@code downId}, always fire
+     *   {@code downId} so quick thumb taps cannot roll off onto a neighbor.
+     * - Once the pointer explicitly slid to another key (updating the highlight and
+     *   key popup), fire that highlighted {@code pressedId} for character/space/shift
+     *   keys, or cancel ({@code null}) if {@code downId} was a sticky function key
+     *   (such as Backspace, Return, or 123).
+     */
+    static Integer resolveReleaseWysiwyg(
+            int downId,
+            int pressedId,
+            int upId,
+            boolean leftDownKey,
+            boolean downIsStickyFunction
+    ) {
+        if (downId < 0 && pressedId < 0 && upId < 0) {
+            return null;
+        }
+        if (!leftDownKey) {
+            return downId >= 0 ? downId : (pressedId >= 0 ? pressedId : upId);
+        }
+        if (downIsStickyFunction) {
+            return (pressedId == downId && downId >= 0) ? downId : null;
+        }
+        if (pressedId >= 0) {
+            return pressedId;
+        }
+        if (upId >= 0) {
+            return upId;
+        }
+        return null;
     }
 
     /**

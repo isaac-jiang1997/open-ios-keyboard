@@ -11,6 +11,7 @@ final class EditorInputPolicy {
     final boolean forceEnglish;
     final boolean suppressCandidates;
     final boolean allowLearning;
+    final boolean allowAutoCapitalize;
     final boolean performEditorAction;
     final int editorAction;
     final boolean sendNewline;
@@ -20,6 +21,7 @@ final class EditorInputPolicy {
             boolean forceEnglish,
             boolean suppressCandidates,
             boolean allowLearning,
+            boolean allowAutoCapitalize,
             boolean performEditorAction,
             int editorAction,
             boolean sendNewline
@@ -28,6 +30,7 @@ final class EditorInputPolicy {
         this.forceEnglish = forceEnglish;
         this.suppressCandidates = suppressCandidates;
         this.allowLearning = allowLearning;
+        this.allowAutoCapitalize = allowAutoCapitalize;
         this.performEditorAction = performEditorAction;
         this.editorAction = editorAction;
         this.sendNewline = sendNewline;
@@ -35,15 +38,19 @@ final class EditorInputPolicy {
 
     static EditorInputPolicy from(EditorInfo info) {
         if (info == null) {
-            return new EditorInputPolicy(false, false, false, false, false, EditorInfo.IME_ACTION_NONE, true);
+            return new EditorInputPolicy(
+                    false, false, false, false, false, false, EditorInfo.IME_ACTION_NONE, true);
         }
-        int inputType = info.inputType;
+        return fromFlags(info.inputType, info.imeOptions);
+    }
+
+    static EditorInputPolicy fromFlags(int inputType, int imeOptions) {
         int clazz = inputType & InputType.TYPE_MASK_CLASS;
         int variation = inputType & InputType.TYPE_MASK_VARIATION;
-        int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
-        boolean noEnterAction = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+        int action = imeOptions & EditorInfo.IME_MASK_ACTION;
+        boolean noEnterAction = (imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
         boolean noPersonalizedLearning =
-                (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
+                (imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
 
         boolean password = isPassword(clazz, variation);
         boolean email = isEmail(clazz, variation);
@@ -59,6 +66,8 @@ final class EditorInputPolicy {
         boolean allowLearning = !noPersonalizedLearning && !sensitiveText && !numberPad;
         boolean forceEnglish = password || email || uri;
         boolean suppressCandidates = password;
+        // Never auto-capitalize passwords, email addresses, URIs, or number fields.
+        boolean allowAutoCapitalize = !forceEnglish && !numberPad && !suppressCandidates;
 
         boolean isAction = action == EditorInfo.IME_ACTION_GO
                 || action == EditorInfo.IME_ACTION_SEARCH
@@ -73,9 +82,53 @@ final class EditorInputPolicy {
                 forceEnglish,
                 suppressCandidates,
                 allowLearning,
+                allowAutoCapitalize,
                 performEditorAction,
                 action,
                 sendNewline);
+    }
+
+    /**
+     * Pure iOS-style sentence-start auto-capitalization rule:
+     * - Disabled in non-English modes or password/email/URI/number fields.
+     * - Enabled at start of field, after newline, after sentence-ending punctuation
+     *   followed by whitespace (e.g. ". ", "! ", "? "), or when the editor explicitly
+     *   requests capitalization via {@code cursorCapsMode}.
+     * - Disabled immediately after a bare period with no space (e.g. "v0." or "github.").
+     */
+    static boolean shouldAutoCapitalize(
+            EditorInputPolicy policy,
+            InputLanguage language,
+            CharSequence textBeforeCursor,
+            int cursorCapsMode
+    ) {
+        if (policy == null || !policy.allowAutoCapitalize || language != InputLanguage.ENGLISH) {
+            return false;
+        }
+        if (cursorCapsMode != 0) {
+            return true;
+        }
+        if (textBeforeCursor == null || textBeforeCursor.length() == 0) {
+            return true;
+        }
+        int len = textBeforeCursor.length();
+        char last = textBeforeCursor.charAt(len - 1);
+        if (last == '\n') {
+            return true;
+        }
+        if (last == ' ') {
+            // Look past trailing spaces to check if preceded by sentence-ending punctuation.
+            int i = len - 1;
+            while (i > 0 && textBeforeCursor.charAt(i - 1) == ' ') {
+                i--;
+            }
+            if (i == 0) {
+                return true;
+            }
+            char prev = textBeforeCursor.charAt(i - 1);
+            return prev == '.' || prev == '!' || prev == '?';
+        }
+        return false;
     }
 
     private static boolean isPassword(int clazz, int variation) {

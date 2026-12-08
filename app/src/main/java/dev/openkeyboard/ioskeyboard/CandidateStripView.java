@@ -1,7 +1,6 @@
 package dev.openkeyboard.ioskeyboard;
 
 import android.content.Context;
-import android.graphics.Color;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -9,11 +8,13 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
 public final class CandidateStripView extends LinearLayout {
     private static final char CANDIDATE_SEPARATOR = '\u001f';
+    private static final int MAX_STRIP_CANDIDATES = 24;
 
     interface Listener {
         void onCandidate(String text);
@@ -26,10 +27,14 @@ public final class CandidateStripView extends LinearLayout {
     private final HorizontalScrollView pinyinScroll;
     private final LinearLayout pinyinRow;
     private final View rowDivider;
+    private final LinearLayout bottomRow;
     private final HorizontalScrollView candidateScroll;
     private final LinearLayout candidateRow;
     private final TextView expandButton;
     private final View divider;
+    private final List<TextView> pinyinViewPool = new ArrayList<>();
+    private final List<TextView> candidateViewPool = new ArrayList<>();
+    private IosKeyboardTheme.Palette palette = IosKeyboardTheme.Palette.LIGHT;
     private Listener listener;
     private boolean reserveSpaceWhenEmpty;
     private boolean expanded;
@@ -37,12 +42,10 @@ public final class CandidateStripView extends LinearLayout {
     public CandidateStripView(Context context) {
         super(context);
         setOrientation(VERTICAL);
-        setBackgroundColor(IosKeyboardTheme.KEYBOARD_BG);
 
         pinyinScroll = new HorizontalScrollView(context);
         pinyinScroll.setHorizontalScrollBarEnabled(false);
         pinyinScroll.setFillViewport(false);
-        pinyinScroll.setBackgroundColor(IosKeyboardTheme.KEYBOARD_BG);
 
         pinyinRow = new LinearLayout(context);
         pinyinRow.setOrientation(HORIZONTAL);
@@ -52,23 +55,20 @@ public final class CandidateStripView extends LinearLayout {
                 HorizontalScrollView.LayoutParams.MATCH_PARENT));
         addView(pinyinScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(24)));
+                dp(22)));
 
         rowDivider = new View(context);
-        rowDivider.setBackgroundColor(Color.rgb(188, 193, 201));
         addView(rowDivider, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(1)));
 
-        LinearLayout bottom = new LinearLayout(context);
-        bottom.setOrientation(HORIZONTAL);
-        bottom.setGravity(Gravity.CENTER_VERTICAL);
-        bottom.setBackgroundColor(IosKeyboardTheme.KEYBOARD_BG);
+        bottomRow = new LinearLayout(context);
+        bottomRow.setOrientation(HORIZONTAL);
+        bottomRow.setGravity(Gravity.CENTER_VERTICAL);
 
         candidateScroll = new HorizontalScrollView(context);
         candidateScroll.setHorizontalScrollBarEnabled(false);
         candidateScroll.setFillViewport(false);
-        candidateScroll.setBackgroundColor(IosKeyboardTheme.KEYBOARD_BG);
 
         candidateRow = new LinearLayout(context);
         candidateRow.setOrientation(HORIZONTAL);
@@ -78,19 +78,17 @@ public final class CandidateStripView extends LinearLayout {
                 HorizontalScrollView.LayoutParams.WRAP_CONTENT,
                 HorizontalScrollView.LayoutParams.MATCH_PARENT));
 
-        bottom.addView(candidateScroll, new LinearLayout.LayoutParams(
+        bottomRow.addView(candidateScroll, new LinearLayout.LayoutParams(
                 0,
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 1f));
 
         divider = new View(context);
-        divider.setBackgroundColor(Color.rgb(168, 173, 181));
-        bottom.addView(divider, new LinearLayout.LayoutParams(dp(1), dp(28)));
+        bottomRow.addView(divider, new LinearLayout.LayoutParams(dp(1), dp(26)));
 
         expandButton = new TextView(context);
         expandButton.setText("⌄");
         expandButton.setGravity(Gravity.CENTER);
-        expandButton.setTextColor(IosKeyboardTheme.TEXT_SECONDARY);
         expandButton.setTextSize(24);
         expandButton.setIncludeFontPadding(false);
         expandButton.setOnClickListener(v -> {
@@ -99,15 +97,33 @@ public final class CandidateStripView extends LinearLayout {
                 listener.onExpandCandidates();
             }
         });
-        bottom.addView(expandButton, new LinearLayout.LayoutParams(
+        bottomRow.addView(expandButton, new LinearLayout.LayoutParams(
                 dp(38),
                 LinearLayout.LayoutParams.MATCH_PARENT));
 
-        addView(bottom, new LinearLayout.LayoutParams(
+        addView(bottomRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(39)));
+                dp(35)));
 
+        applyPalette(IosKeyboardTheme.Palette.of(context));
         setCandidateRows(Collections.emptyList(), Collections.emptyList(), false);
+    }
+
+    void applyPalette(IosKeyboardTheme.Palette palette) {
+        this.palette = palette == null ? IosKeyboardTheme.Palette.LIGHT : palette;
+        setBackgroundColor(this.palette.keyboardBg);
+        pinyinScroll.setBackgroundColor(this.palette.keyboardBg);
+        rowDivider.setBackgroundColor(this.palette.divider);
+        bottomRow.setBackgroundColor(this.palette.keyboardBg);
+        candidateScroll.setBackgroundColor(this.palette.keyboardBg);
+        divider.setBackgroundColor(this.palette.dividerStrong);
+        expandButton.setTextColor(this.palette.textSecondary);
+        for (TextView view : pinyinViewPool) {
+            view.setTextColor(this.palette.textPrimary);
+        }
+        for (TextView view : candidateViewPool) {
+            view.setTextColor(this.palette.textPrimary);
+        }
     }
 
     void setListener(Listener listener) {
@@ -132,12 +148,11 @@ public final class CandidateStripView extends LinearLayout {
     }
 
     void setCandidateRows(List<String> pinyinCandidates, List<String> chineseCandidates, boolean composing) {
-        pinyinRow.removeAllViews();
-        candidateRow.removeAllViews();
-
         boolean hasPinyin = pinyinCandidates != null && !pinyinCandidates.isEmpty();
         boolean hasChinese = chineseCandidates != null && !chineseCandidates.isEmpty();
         if (!hasPinyin && !hasChinese) {
+            hidePooledViews(pinyinViewPool, 0);
+            hidePooledViews(candidateViewPool, 0);
             setVisibility(reserveSpaceWhenEmpty ? View.VISIBLE : View.GONE);
             pinyinScroll.setVisibility(View.GONE);
             rowDivider.setVisibility(View.GONE);
@@ -155,24 +170,23 @@ public final class CandidateStripView extends LinearLayout {
         divider.setVisibility(composing && hasChinese ? View.VISIBLE : View.GONE);
         expandButton.setVisibility(composing && hasChinese ? View.VISIBLE : View.GONE);
 
-        if (hasPinyin) {
-            for (String pinyin : pinyinCandidates) {
-                addPinyinText(pinyin);
-            }
+        int pinyinCount = hasPinyin ? pinyinCandidates.size() : 0;
+        for (int i = 0; i < pinyinCount; i++) {
+            bindPinyinView(i, pinyinCandidates.get(i));
         }
-        if (hasChinese) {
-            for (String candidate : chineseCandidates) {
-                addCandidateText(candidate, composing);
-            }
+        hidePooledViews(pinyinViewPool, pinyinCount);
+
+        int candidateCount = hasChinese ? Math.min(MAX_STRIP_CANDIDATES, chineseCandidates.size()) : 0;
+        for (int i = 0; i < candidateCount; i++) {
+            bindCandidateView(i, chineseCandidates.get(i));
         }
+        hidePooledViews(candidateViewPool, candidateCount);
+
         pinyinScroll.scrollTo(0, 0);
         candidateScroll.scrollTo(0, 0);
     }
 
     void setPunctuationCandidates(List<String> punctuationCandidates) {
-        pinyinRow.removeAllViews();
-        candidateRow.removeAllViews();
-
         boolean hasCandidates = punctuationCandidates != null && !punctuationCandidates.isEmpty();
         if (!hasCandidates) {
             setCandidateRows(Collections.emptyList(), Collections.emptyList(), false);
@@ -186,54 +200,93 @@ public final class CandidateStripView extends LinearLayout {
         expandButton.setVisibility(View.VISIBLE);
         setExpanded(false);
 
-        for (String candidate : punctuationCandidates) {
-            addCandidateText(candidate, true);
+        hidePooledViews(pinyinViewPool, 0);
+        int count = Math.min(MAX_STRIP_CANDIDATES, punctuationCandidates.size());
+        for (int i = 0; i < count; i++) {
+            bindCandidateView(i, punctuationCandidates.get(i));
         }
+        hidePooledViews(candidateViewPool, count);
+
         pinyinScroll.scrollTo(0, 0);
         candidateScroll.scrollTo(0, 0);
     }
 
-    private void addPinyinText(String text) {
-        TextView view = new TextView(getContext());
-        view.setText(text);
-        view.setSingleLine(true);
-        view.setGravity(Gravity.CENTER);
-        view.setTextSize(17);
-        view.setTextColor(IosKeyboardTheme.TEXT_PRIMARY);
-        view.setIncludeFontPadding(false);
-        view.setPadding(dp(13), 0, dp(13), 0);
-        view.setMinWidth(dp(34));
-        view.setOnClickListener(v -> {
-            if (listener != null) {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                listener.onPinyinCandidate(text);
-            }
-        });
-        pinyinRow.addView(view, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT));
+    private void bindPinyinView(int index, String text) {
+        TextView view;
+        if (index < pinyinViewPool.size()) {
+            view = pinyinViewPool.get(index);
+        } else {
+            view = new TextView(getContext());
+            view.setSingleLine(true);
+            view.setGravity(Gravity.CENTER);
+            view.setTextSize(16);
+            view.setTextColor(palette.textPrimary);
+            view.setIncludeFontPadding(false);
+            view.setPadding(dp(12), 0, dp(12), 0);
+            view.setMinWidth(dp(34));
+            view.setOnClickListener(v -> {
+                Object tag = v.getTag();
+                if (listener != null && tag instanceof String) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    listener.onPinyinCandidate((String) tag);
+                }
+            });
+            pinyinViewPool.add(view);
+            pinyinRow.addView(view, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT));
+        }
+        view.setTag(text);
+        if (!text.contentEquals(view.getText())) {
+            view.setText(text);
+        }
+        if (view.getVisibility() != View.VISIBLE) {
+            view.setVisibility(View.VISIBLE);
+        }
     }
 
-    private void addCandidateText(String text, boolean composing) {
+    private void bindCandidateView(int index, String text) {
         String displayText = displayText(text);
-        TextView view = new TextView(getContext());
-        view.setText(displayText);
-        view.setSingleLine(true);
-        view.setGravity(Gravity.CENTER);
-        view.setTextSize(composing ? 20f : 20f);
-        view.setTextColor(IosKeyboardTheme.TEXT_PRIMARY);
-        view.setIncludeFontPadding(false);
-        view.setPadding(dp(11), 0, dp(11), 0);
-        view.setMinWidth(dp(42));
-        view.setOnClickListener(v -> {
-            if (listener != null) {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                listener.onCandidate(displayText);
+        TextView view;
+        if (index < candidateViewPool.size()) {
+            view = candidateViewPool.get(index);
+        } else {
+            view = new TextView(getContext());
+            view.setSingleLine(true);
+            view.setGravity(Gravity.CENTER);
+            view.setTextSize(19.5f);
+            view.setTextColor(palette.textPrimary);
+            view.setIncludeFontPadding(false);
+            view.setPadding(dp(11), 0, dp(11), 0);
+            view.setMinWidth(dp(42));
+            view.setOnClickListener(v -> {
+                Object tag = v.getTag();
+                if (listener != null && tag instanceof String) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    listener.onCandidate((String) tag);
+                }
+            });
+            candidateViewPool.add(view);
+            candidateRow.addView(view, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT));
+        }
+        view.setTag(displayText);
+        if (!displayText.contentEquals(view.getText())) {
+            view.setText(displayText);
+        }
+        if (view.getVisibility() != View.VISIBLE) {
+            view.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private static void hidePooledViews(List<TextView> pool, int fromIndex) {
+        for (int i = fromIndex; i < pool.size(); i++) {
+            TextView view = pool.get(i);
+            if (view.getVisibility() != View.GONE) {
+                view.setVisibility(View.GONE);
             }
-        });
-        candidateRow.addView(view, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT));
+        }
     }
 
     private String displayText(String text) {

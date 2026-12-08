@@ -45,6 +45,8 @@ public final class KeyPopupView extends View {
      */
     private int keyboardTopInPopupCoords;
 
+    private IosKeyboardTheme.Palette palette = IosKeyboardTheme.Palette.LIGHT;
+
     // Reusable draw resources. Allocated once to keep onDraw allocation-free.
     private final Paint bubblePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -66,6 +68,14 @@ public final class KeyPopupView extends View {
         bubblePaint.setStyle(Paint.Style.FILL);
         shadowPaint.setStyle(Paint.Style.FILL);
         textPaint.setTextAlign(Paint.Align.CENTER);
+        palette = IosKeyboardTheme.Palette.of(context);
+    }
+
+    void setPalette(IosKeyboardTheme.Palette palette) {
+        this.palette = palette == null ? IosKeyboardTheme.Palette.LIGHT : palette;
+        if (visible) {
+            invalidate();
+        }
     }
 
     /**
@@ -159,10 +169,27 @@ public final class KeyPopupView extends View {
         // horizontally centered on the anchor.
         final float popupWidth = anchorWidth + 2f * sideExpandPx;
         final float popupHeight = anchorHeight * IosKeyboardTheme.POPUP_HEIGHT_MULTIPLIER;
-        final float popupBottom = anchorTop + bottomTuckPx;
-        final float popupTop = popupBottom - popupHeight;
-        final float popupLeft = anchorCenterX - popupWidth * 0.5f;
-        final float popupRight = anchorCenterX + popupWidth * 0.5f;
+        final float edgeInsetPx = 2f * density;
+        float popupBottom = anchorTop + bottomTuckPx;
+        float popupTop = popupBottom - popupHeight;
+        if (popupTop < edgeInsetPx) {
+            popupTop = edgeInsetPx;
+            popupBottom = Math.max(popupTop + anchorHeight, popupBottom);
+        }
+        float popupLeft = anchorCenterX - popupWidth * 0.5f;
+        float popupRight = anchorCenterX + popupWidth * 0.5f;
+        int viewWidth = getWidth();
+        if (viewWidth > 0) {
+            if (popupLeft < edgeInsetPx) {
+                popupRight += (edgeInsetPx - popupLeft);
+                popupLeft = edgeInsetPx;
+            }
+            if (popupRight > viewWidth - edgeInsetPx) {
+                popupLeft -= (popupRight - (viewWidth - edgeInsetPx));
+                popupRight = viewWidth - edgeInsetPx;
+                popupLeft = Math.max(edgeInsetPx, popupLeft);
+            }
+        }
 
         popupRect.set(popupLeft, popupTop, popupRight, popupBottom);
 
@@ -183,21 +210,27 @@ public final class KeyPopupView extends View {
         // Soft shadow: the same path translated downward by shadowOffsetPx, filled
         // with the alpha-based character-key shadow color so it visually matches the
         // shadows drawn by IosKeyboardView for keys.
-        shadowPaint.setColor(IosKeyboardTheme.CHARACTER_KEY_SHADOW);
+        shadowPaint.setColor(palette.charShadow);
         canvas.save();
         canvas.translate(0f, shadowOffsetPx);
         canvas.drawPath(bubblePath, shadowPaint);
         canvas.restore();
 
         // Bubble fill.
-        bubblePaint.setColor(IosKeyboardTheme.KEY_BG);
+        bubblePaint.setColor(palette.popupBg);
         canvas.drawPath(bubblePath, bubblePaint);
 
         // Label: centered horizontally; vertically biased toward the upper half of the
         // bubble (the lower portion is the narrow neck that tucks into the key, so the
         // text reads better when it sits above the geometric center).
-        textPaint.setColor(IosKeyboardTheme.TEXT_PRIMARY);
-        textPaint.setTextSize(anchorHeight * IosKeyboardTheme.POPUP_TEXT_SCALE);
+        textPaint.setColor(palette.textPrimary);
+        float targetSize = anchorHeight * IosKeyboardTheme.POPUP_TEXT_SCALE;
+        float maxTextWidth = Math.max(8f * density, popupRect.width() - 8f * density);
+        textPaint.setTextSize(targetSize);
+        float measured = textPaint.measureText(label);
+        if (measured > maxTextWidth && measured > 0f) {
+            textPaint.setTextSize(Math.max(12f * density, targetSize * (maxTextWidth / measured)));
+        }
         final Paint.FontMetrics fm = textPaint.getFontMetrics();
         // 0.40 places the text center at 40% from the top of the bubble.
         final float textCenterY = popupRect.top + popupRect.height() * 0.40f;
