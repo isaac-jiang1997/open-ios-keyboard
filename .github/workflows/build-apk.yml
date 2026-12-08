@@ -28,6 +28,30 @@ jobs:
           java-version: "17"
           cache: gradle
 
+      - name: Cache Boost archive
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/openkeyboard-boost
+          key: boost-1.89.0
+
+      - name: Install ccache and restore native cache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+          mkdir -p "$HOME/.cache/openkeyboard-boost" "$HOME/.cache/ccache"
+          echo "OPENKEYBOARD_BOOST_CACHE_DIR=$HOME/.cache/openkeyboard-boost" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${{ github.workspace }}" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=1G" >> "$GITHUB_ENV"
+
+      - name: Cache ccache objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-arm64-${{ hashFiles('app/src/main/cpp/CMakeLists.txt', 'app/src/main/cpp/rime_bridge.cpp') }}
+          restore-keys: |
+            ccache-arm64-
+
       - name: Install Android SDK packages
         run: |
           set -euo pipefail

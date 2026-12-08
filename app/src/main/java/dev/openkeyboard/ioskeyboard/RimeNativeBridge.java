@@ -44,6 +44,11 @@ final class RimeNativeBridge {
         return fromArray(nativeProcessKey(keyCode));
     }
 
+    static String feedKey(int keyCode) {
+        String commit = nativeFeedKey(keyCode);
+        return commit == null ? "" : commit;
+    }
+
     static Snapshot selectCandidate(int index) {
         return fromArray(nativeSelectCandidate(index));
     }
@@ -115,6 +120,8 @@ final class RimeNativeBridge {
     private static native String[] nativeSelectSchema(String schemaId);
 
     private static native String[] nativeProcessKey(int keyCode);
+
+    private static native String nativeFeedKey(int keyCode);
 
     private static native String[] nativeSelectCandidate(int index);
 

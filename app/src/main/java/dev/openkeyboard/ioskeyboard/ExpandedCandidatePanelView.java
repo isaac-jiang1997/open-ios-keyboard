@@ -3,7 +3,6 @@ package dev.openkeyboard.ioskeyboard;
 import android.content.Context;
 import android.graphics.Color;
 import android.view.Gravity;
-import android.view.HapticFeedbackConstants;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -20,12 +19,14 @@ public final class ExpandedCandidatePanelView extends ScrollView {
         void onExpandedCandidate(String text);
     }
 
+    private final KeyboardFeedback feedback;
     private final LinearLayout rows;
     private IosKeyboardTheme.Palette palette = IosKeyboardTheme.Palette.LIGHT;
     private Listener listener;
 
     public ExpandedCandidatePanelView(Context context) {
         super(context);
+        feedback = new KeyboardFeedback(context);
         setFillViewport(false);
         setVerticalScrollBarEnabled(false);
         setOverScrollMode(OVER_SCROLL_NEVER);
@@ -100,7 +101,7 @@ public final class ExpandedCandidatePanelView extends ScrollView {
         view.setPadding(dp(3), 0, dp(3), 0);
         view.setOnClickListener(v -> {
             if (listener != null && !displayText.isEmpty()) {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                feedback.onCandidateTap(v);
                 listener.onExpandedCandidate(displayText);
             }
         });

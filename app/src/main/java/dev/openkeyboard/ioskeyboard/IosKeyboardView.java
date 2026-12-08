@@ -1,6 +1,7 @@
 package dev.openkeyboard.ioskeyboard;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -12,7 +13,6 @@ import android.os.SystemClock;
 import android.text.TextPaint;
 import android.util.AttributeSet;
 import android.util.SparseArray;
-import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
@@ -20,6 +20,7 @@ import android.view.ViewConfiguration;
 import android.widget.OverScroller;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
@@ -27,14 +28,20 @@ public final class IosKeyboardView extends View {
     interface Listener {
         void onKey(KeyboardKey key);
         void onBackspace();
+        void onDeleteWord();
         void onMoveCursor(int delta);
+        void onAlternativeCommit(String text);
+        void onTemporarySymbolCommit(String output);
     }
 
     private static final long BACKSPACE_ARM_MS = 70;
     private static final long BACKSPACE_REPEAT_DELAY_MS = 430;
     private static final long BACKSPACE_REPEAT_INTERVAL_MS = 58;
     private static final long SPACE_TRACKPAD_DELAY_MS = 320;
+    private static final long ALTERNATIVES_DELAY_MS = 360;
+    private static final long SYMBOL_SLIDE_DELAY_MS = 160;
     private static final float SPACE_TRACKPAD_STEP_DP = 12f;
+    private static final float BACKSPACE_SWIPE_WORD_DP = 34f;
     private static final float EMOJI_REF_WIDTH = 1320f;
     private static final float EMOJI_REF_HEIGHT = 980f;
     private static final float EMOJI_GRID_TOP = 32f;
@@ -44,6 +51,15 @@ public final class IosKeyboardView extends View {
     private static final int[] EMOJI_CATEGORY_ROW_ANCHORS = {0, 2, 10, 12, 14, 15, 16, 17, 19};
 
     private IosKeyboardTheme.Palette palette = IosKeyboardTheme.Palette.LIGHT;
+    private KeyboardPreferences preferences;
+    private KeyboardFeedback feedback;
+    private Bitmap staticKeysBitmap;
+    private Canvas staticKeysCanvas;
+    private boolean staticKeysDirty = true;
+    private float[] dynamicHitBiases;
+    private List<String> recentEmojis = Collections.emptyList();
+    private KeyboardMode symbolSlideReturnMode;
+    private int symbolSlidePointerId = -1;
     private final Paint keyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint specialKeyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shiftActivePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -118,6 +134,24 @@ public final class IosKeyboardView extends View {
         this.listener = listener;
     }
 
+    void setDynamicHitBiases(float[] biases) {
+        this.dynamicHitBiases = biases;
+    }
+
+    void setRecentEmojis(List<String> recent) {
+        this.recentEmojis = recent == null ? Collections.emptyList() : recent;
+        if (mode == KeyboardMode.EMOJI) {
+            rebuildRows();
+            invalidate();
+        }
+    }
+
+    void refreshPreferences() {
+        staticKeysDirty = true;
+        requestLayout();
+        invalidate();
+    }
+
     void applyPalette(IosKeyboardTheme.Palette palette) {
         this.palette = palette == null ? IosKeyboardTheme.Palette.LIGHT : palette;
         keyPaint.setColor(this.palette.keyBg);
@@ -137,6 +171,7 @@ public final class IosKeyboardView extends View {
         emojiDividerPaint.setColor(this.palette.divider);
         emojiSelectedCatPaint.setColor(this.palette.emojiPressedBg);
         textPaint.setColor(this.palette.textPrimary);
+        staticKeysDirty = true;
         invalidate();
     }
 
@@ -253,6 +288,7 @@ public final class IosKeyboardView extends View {
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        releaseStaticKeysCache();
         layoutKeys(w, h);
     }
 
@@ -261,6 +297,7 @@ public final class IosKeyboardView extends View {
         cancelAllPointers();
         handler.removeCallbacks(emojiRepeatBackspace);
         recycleEmojiVelocityTracker();
+        releaseStaticKeysCache();
         if (emojiScroller != null) {
             emojiScroller.forceFinished(true);
         }
@@ -274,17 +311,86 @@ public final class IosKeyboardView extends View {
             drawEmojiPanel(canvas);
             return;
         }
+        // Trackpad mode or live Shift chord renders directly to reflect dynamic labels.
+        if (isSpaceTrackpadActive() || isShiftPointerHeld()) {
+            canvas.drawColor(palette.keyboardBg);
+            for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {
+                if (isCoveredByPunctuationStrip(rowIndex)) {
+                    continue;
+                }
+                for (KeyboardKey key : rows.get(rowIndex)) {
+                    drawKey(canvas, key, isKeyPressed(key));
+                }
+            }
+            return;
+        }
+        ensureStaticKeysBitmap();
+        if (staticKeysBitmap != null) {
+            canvas.drawBitmap(staticKeysBitmap, 0f, 0f, null);
+            // Only redraw the 1-2 actively pressed keys over the cached layer.
+            for (int i = 0; i < pointers.size(); i++) {
+                Pointer p = pointers.valueAt(i);
+                if (!p.spaceTrackpadArmed && p.pressedKey != null) {
+                    drawKey(canvas, p.pressedKey, true);
+                }
+            }
+            return;
+        }
         canvas.drawColor(palette.keyboardBg);
-
         for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {
             if (isCoveredByPunctuationStrip(rowIndex)) {
                 continue;
             }
-            List<KeyboardKey> row = rows.get(rowIndex);
-            for (KeyboardKey key : row) {
-                drawKey(canvas, key);
+            for (KeyboardKey key : rows.get(rowIndex)) {
+                drawKey(canvas, key, isKeyPressed(key));
             }
         }
+    }
+
+    private void ensureStaticKeysBitmap() {
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0 || rows == null) {
+            return;
+        }
+        if (staticKeysBitmap == null
+                || staticKeysBitmap.isRecycled()
+                || staticKeysBitmap.getWidth() != w
+                || staticKeysBitmap.getHeight() != h) {
+            releaseStaticKeysCache();
+            try {
+                staticKeysBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                staticKeysCanvas = new Canvas(staticKeysBitmap);
+                staticKeysDirty = true;
+            } catch (OutOfMemoryError ignored) {
+                staticKeysBitmap = null;
+                staticKeysCanvas = null;
+                return;
+            }
+        }
+        if (staticKeysDirty && staticKeysCanvas != null) {
+            staticKeysCanvas.drawColor(palette.keyboardBg);
+            for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {
+                if (isCoveredByPunctuationStrip(rowIndex)) {
+                    continue;
+                }
+                for (KeyboardKey key : rows.get(rowIndex)) {
+                    drawKey(staticKeysCanvas, key, false);
+                }
+            }
+            staticKeysDirty = false;
+        }
+    }
+
+    private void releaseStaticKeysCache() {
+        if (staticKeysBitmap != null) {
+            if (!staticKeysBitmap.isRecycled()) {
+                staticKeysBitmap.recycle();
+            }
+            staticKeysBitmap = null;
+            staticKeysCanvas = null;
+        }
+        staticKeysDirty = true;
     }
 
     @Override
@@ -347,7 +453,9 @@ public final class IosKeyboardView extends View {
                         ? emojiCategoryAt(event.getX(), event.getY())
                         : -1;
                 if (pressedKey != null || pressedEmojiCategory >= 0) {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    if (feedback != null) {
+                        feedback.onKeyPress(this, pressedKey != null ? pressedKey.action : KeyAction.CHARACTER);
+                    }
                     if (pressedKey != null && pressedKey.action == KeyAction.BACKSPACE) {
                         if (listener != null) {
                             listener.onBackspace();
@@ -545,6 +653,8 @@ public final class IosKeyboardView extends View {
         caretUnderlinePaint.setStrokeCap(Paint.Cap.ROUND);
 
         textPaint.setTextAlign(Paint.Align.CENTER);
+        preferences = KeyboardPreferences.getInstance(getContext());
+        feedback = new KeyboardFeedback(getContext());
         ViewConfiguration vc = ViewConfiguration.get(getContext());
         touchSlop = vc.getScaledTouchSlop();
         minFlingVelocity = vc.getScaledMinimumFlingVelocity();
@@ -559,11 +669,12 @@ public final class IosKeyboardView extends View {
     }
 
     private void rebuildRows() {
-        if (pointers.size() > 0) {
+        if (pointers.size() > 0 && symbolSlidePointerId < 0) {
             layoutDirty = true;
             return;
         }
         layoutDirty = false;
+        staticKeysDirty = true;
         rows = IosKeyboardLayout.rows(
                 mode,
                 shifted,
@@ -571,7 +682,8 @@ public final class IosKeyboardView extends View {
                 language,
                 chineseKeyboardLayout,
                 composing,
-                punctuationStripVisible);
+                punctuationStripVisible,
+                recentEmojis);
         if (getWidth() > 0 && getHeight() > 0) {
             layoutKeys(getWidth(), getHeight());
         }
@@ -962,7 +1074,7 @@ public final class IosKeyboardView extends View {
                 radius, radius, shadowPaint);
     }
 
-    private void drawKey(Canvas canvas, KeyboardKey key) {
+    private void drawKey(Canvas canvas, KeyboardKey key, boolean pressed) {
         if (isPunctuationStripKey(key)) {
             drawPunctuationStripKey(canvas, key);
             return;
@@ -979,7 +1091,7 @@ public final class IosKeyboardView extends View {
         if (key.action == KeyAction.SHIFT && effectiveShifted) {
             fill = shiftActivePaint;
         }
-        if (isKeyPressed(key)) {
+        if (pressed) {
             fill = pressedFillFor(key);
         }
         RectF r = key.bounds;
@@ -1252,8 +1364,13 @@ public final class IosKeyboardView extends View {
     }
 
     void setReturnKeyAppearance(String label, boolean isAction) {
-        this.returnKeyLabel = label == null ? "return" : label;
+        String nextLabel = label == null ? "return" : label;
+        if (nextLabel.equals(this.returnKeyLabel) && this.returnKeyIsAction == isAction) {
+            return;
+        }
+        this.returnKeyLabel = nextLabel;
         this.returnKeyIsAction = isAction;
+        staticKeysDirty = true;
         invalidate();
     }
 
@@ -1438,7 +1555,21 @@ public final class IosKeyboardView extends View {
                 && !KeyHitResolver.isStickyFunction(sticky.action))
                 ? hysteresisPx
                 : 0f;
-        int id = KeyHitResolver.hit(hitRefs, x, sampleY, stickyId, hysteresis, snapPx);
+        int id;
+        boolean useDynamicWeights = !useHysteresis
+                && mode == KeyboardMode.LETTERS
+                && dynamicHitBiases != null
+                && preferences != null
+                && preferences.isDynamicHitTargetEnabled()
+                && !(language == InputLanguage.CHINESE
+                && chineseKeyboardLayout == ChineseKeyboardLayout.NINE_KEY);
+        if (useDynamicWeights) {
+            float maxBiasPx = Math.max(dp(4), Math.min(dp(8), snapPx * 0.34f));
+            id = KeyHitResolver.hitWeighted(
+                    hitRefs, x, sampleY, stickyId, hysteresis, snapPx, dynamicHitBiases, maxBiasPx);
+        } else {
+            id = KeyHitResolver.hit(hitRefs, x, sampleY, stickyId, hysteresis, snapPx);
+        }
         if (id < 0 || id >= flatKeys.size()) {
             return null;
         }
@@ -1474,9 +1605,19 @@ public final class IosKeyboardView extends View {
                 int id = flatKeys.size();
                 flatKeys.add(key);
                 RectF b = key.bounds;
+                int letterIndex = -1;
+                if (key.action == KeyAction.CHARACTER
+                        && key.output != null
+                        && key.output.length() == 1) {
+                    char lower = Character.toLowerCase(key.output.charAt(0));
+                    if (lower >= 'a' && lower <= 'z') {
+                        letterIndex = lower - 'a';
+                    }
+                }
                 hitRefs.add(new KeyHitResolver.KeyRef(
                         id, b.left, b.top, b.right, b.bottom,
-                        KeyHitResolver.isStickyFunction(key.action)));
+                        KeyHitResolver.isStickyFunction(key.action),
+                        letterIndex));
                 minSide = Math.min(minSide, Math.min(Math.max(1f, b.width()), Math.max(1f, b.height())));
             }
         }
@@ -1487,6 +1628,7 @@ public final class IosKeyboardView extends View {
             // Subtle upward bias for gaps only (never large enough to steal taps from the row below).
             hitYOffsetPx = Math.min(dp(3.5f), Math.max(dp(2f), minSide * 0.08f));
         }
+        staticKeysDirty = true;
     }
 
     private boolean shouldShowKeyPopup() {
@@ -1562,13 +1704,26 @@ public final class IosKeyboardView extends View {
                 KeyboardKey popupKey = casedPopupKey(pointer.downKey);
                 applyPopupCommand(popupController.onPress(popupKey, mode));
             }
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            if (feedback != null) {
+                feedback.onKeyPress(this, pointer.downKey.action);
+            }
             if (pointer.downKey.action == KeyAction.BACKSPACE) {
                 handler.postDelayed(pointer.armBackspace, BACKSPACE_ARM_MS);
             } else if (pointer.downKey.action == KeyAction.SPACE
                     && !composing
                     && pointers.size() == 1) {
                 handler.postDelayed(pointer.armSpaceTrackpad, SPACE_TRACKPAD_DELAY_MS);
+            } else if ((pointer.downKey.action == KeyAction.MODE_123
+                    || pointer.downKey.action == KeyAction.MODE_SYMBOLS)
+                    && mode == KeyboardMode.LETTERS
+                    && pointers.size() == 1) {
+                handler.postDelayed(pointer.armSymbolSlide, SYMBOL_SLIDE_DELAY_MS);
+            } else if (pointers.size() == 1 && !sensitiveInput) {
+                List<String> alts = KeyAlternatives.forKey(casedPopupKey(pointer.downKey), language, mode);
+                if (!alts.isEmpty()) {
+                    pointer.pendingAlternatives = alts;
+                    handler.postDelayed(pointer.armAlternatives, ALTERNATIVES_DELAY_MS);
+                }
             }
             invalidate();
         }
@@ -1581,17 +1736,62 @@ public final class IosKeyboardView extends View {
         }
         pointer.lastX = x;
         pointer.lastY = y;
+        if (pointer.alternativesActive && popupView != null) {
+            int nextIndex = popupView.resolveAlternativeIndexForX(x);
+            if (nextIndex != pointer.selectedAlternativeIndex) {
+                pointer.selectedAlternativeIndex = nextIndex;
+                popupView.setSelectedAlternativeIndex(nextIndex);
+                if (feedback != null) {
+                    feedback.onCursorStep(this);
+                }
+            }
+            return;
+        }
         if (pointer.spaceTrackpadArmed) {
             float stepPx = Math.max(dp(10), dp(SPACE_TRACKPAD_STEP_DP));
             float deltaX = x - pointer.trackpadAnchorX;
             int steps = (int) (deltaX / stepPx);
             if (steps != 0) {
                 pointer.trackpadAnchorX += steps * stepPx;
+                if (feedback != null) {
+                    feedback.onCursorStep(this);
+                }
                 if (listener != null) {
                     listener.onMoveCursor(steps);
                 }
             }
             return;
+        }
+        // Backspace left-swipe word delete (iOS/Gboard signature gesture)
+        if (!pointer.consumed
+                && !pointer.backspaceSwipeDeleted
+                && pointer.downKey != null
+                && pointer.downKey.action == KeyAction.BACKSPACE) {
+            float dx = x - pointer.downX;
+            float dy = Math.abs(y - pointer.downY);
+            if (dx <= -dp(BACKSPACE_SWIPE_WORD_DP) && dy <= dp(40)) {
+                pointer.backspaceSwipeDeleted = true;
+                pointer.consumed = true;
+                pointer.cancelBackspace();
+                if (feedback != null) {
+                    feedback.onLongPress(this);
+                }
+                if (listener != null) {
+                    listener.onDeleteWord();
+                }
+                invalidate();
+                return;
+            }
+        }
+        // Fast drag off 123 / #@¥ immediately activates temporary symbol-slide layer.
+        if (!pointer.symbolSlideActive
+                && pointer.downKey != null
+                && (pointer.downKey.action == KeyAction.MODE_123
+                || pointer.downKey.action == KeyAction.MODE_SYMBOLS)
+                && mode == KeyboardMode.LETTERS
+                && pointers.size() == 1
+                && !KeyHitResolver.isTap(pointer.downX, pointer.downY, x, y, dp(14))) {
+            enterSymbolSlide(pointer);
         }
         KeyboardKey current = locateKey(x, y, pointer.pressedKey, true);
         if (current == pointer.pressedKey) {
@@ -1600,6 +1800,7 @@ public final class IosKeyboardView extends View {
         if (current != pointer.downKey) {
             pointer.leftDownKey = true;
             pointer.cancelSpaceTrackpad();
+            pointer.cancelAlternatives();
         }
         boolean leftBackspace = pointer.pressedKey != null
                 && pointer.pressedKey.action == KeyAction.BACKSPACE;
@@ -1608,6 +1809,7 @@ public final class IosKeyboardView extends View {
             pointer.cancelBackspace();
         }
         if (!pointer.consumed
+                && !pointer.symbolSlideActive
                 && current != null
                 && current.action == KeyAction.BACKSPACE
                 && !pointer.backspaceArmed) {
@@ -1629,11 +1831,54 @@ public final class IosKeyboardView extends View {
         if (pointer == null) {
             return;
         }
-        pointer.cancelBackspace();
-        pointer.cancelSpaceTrackpad();
+        pointer.cancelAllTimers();
+
+        if (pointer.alternativesActive) {
+            String chosen = (pointer.pendingAlternatives != null
+                    && pointer.selectedAlternativeIndex >= 0
+                    && pointer.selectedAlternativeIndex < pointer.pendingAlternatives.size())
+                    ? pointer.pendingAlternatives.get(pointer.selectedAlternativeIndex)
+                    : null;
+            pointers.remove(pointerId);
+            if (popupView != null) {
+                popupView.hide();
+            }
+            if (popupController != null) {
+                popupController.onDismiss();
+            }
+            invalidate();
+            if (chosen != null && listener != null) {
+                listener.onAlternativeCommit(chosen);
+            }
+            flushDeferredLayout();
+            return;
+        }
+
+        if (pointer.symbolSlideActive) {
+            KeyboardKey released = locateKey(x, y, null, false);
+            KeyboardMode restoreMode = symbolSlideReturnMode != null ? symbolSlideReturnMode : KeyboardMode.LETTERS;
+            symbolSlideReturnMode = null;
+            symbolSlidePointerId = -1;
+            pointers.remove(pointerId);
+            if (keyPopupEnabled) {
+                applyPopupCommand(popupController.onRelease());
+            }
+            mode = restoreMode;
+            rebuildRows();
+            invalidate();
+            if (released != null
+                    && released.action == KeyAction.CHARACTER
+                    && released.output != null
+                    && listener != null) {
+                listener.onTemporarySymbolCommit(released.output);
+            }
+            return;
+        }
+
         boolean wasTrackpad = pointer.spaceTrackpadArmed;
         boolean wasShiftChord = pointer.shiftChordUsed;
-        KeyboardKey fireKey = (pointer.consumed || wasTrackpad || wasShiftChord)
+        boolean wasSwipeDelete = pointer.backspaceSwipeDeleted;
+        KeyboardKey fireKey = (pointer.consumed || wasTrackpad || wasShiftChord || wasSwipeDelete)
                 ? null
                 : resolveFireKey(pointer, x, y);
         boolean armed = pointer.backspaceArmed;
@@ -1656,6 +1901,26 @@ public final class IosKeyboardView extends View {
             }
         }
         flushDeferredLayout();
+    }
+
+    private void enterSymbolSlide(Pointer pointer) {
+        if (pointer == null || pointer.symbolSlideActive || pointer.downKey == null) {
+            return;
+        }
+        pointer.cancelSymbolSlide();
+        pointer.symbolSlideActive = true;
+        symbolSlideReturnMode = mode;
+        symbolSlidePointerId = pointer.id;
+        KeyboardMode target = pointer.downKey.action == KeyAction.MODE_SYMBOLS
+                ? KeyboardMode.SYMBOLS
+                : KeyboardMode.NUMBERS;
+        mode = target;
+        rebuildRows();
+        pointer.pressedKey = locateKey(pointer.lastX, pointer.lastY, null, false);
+        if (feedback != null) {
+            feedback.onCursorStep(this);
+        }
+        invalidate();
     }
 
     private KeyboardKey resolveFireKey(Pointer pointer, float x, float y) {
@@ -1689,15 +1954,18 @@ public final class IosKeyboardView extends View {
     private void commitRollover() {
         for (int i = 0; i < pointers.size(); i++) {
             Pointer held = pointers.valueAt(i);
-            if (held.consumed || held.spaceTrackpadArmed || held.downKey == null) {
+            if (held.consumed
+                    || held.spaceTrackpadArmed
+                    || held.alternativesActive
+                    || held.symbolSlideActive
+                    || held.downKey == null) {
                 continue;
             }
             if (!KeyHitResolver.shouldRolloverCommit(held.downKey.action)) {
                 continue;
             }
             held.consumed = true;
-            held.cancelBackspace();
-            held.cancelSpaceTrackpad();
+            held.cancelAllTimers();
             KeyboardKey fireKey = resolveFireKey(held, held.lastX, held.lastY);
             if (fireKey != null && fireKey.action != KeyAction.BACKSPACE) {
                 dispatchKey(fireKey);
@@ -1755,11 +2023,18 @@ public final class IosKeyboardView extends View {
 
     private void cancelAllPointers() {
         for (int i = 0; i < pointers.size(); i++) {
-            Pointer p = pointers.valueAt(i);
-            p.cancelBackspace();
-            p.cancelSpaceTrackpad();
+            pointers.valueAt(i).cancelAllTimers();
         }
         pointers.clear();
+        if (symbolSlidePointerId >= 0) {
+            KeyboardMode restore = symbolSlideReturnMode != null ? symbolSlideReturnMode : KeyboardMode.LETTERS;
+            symbolSlidePointerId = -1;
+            symbolSlideReturnMode = null;
+            if (mode != restore) {
+                mode = restore;
+                rebuildRows();
+            }
+        }
     }
 
     private void flushDeferredLayout() {
@@ -1789,10 +2064,15 @@ public final class IosKeyboardView extends View {
         float lastY;
         float trackpadAnchorX;
         boolean backspaceArmed;
+        boolean backspaceSwipeDeleted;
         boolean spaceTrackpadArmed;
+        boolean alternativesActive;
+        boolean symbolSlideActive;
         boolean leftDownKey;
         boolean shiftChordUsed;
         boolean consumed;
+        List<String> pendingAlternatives;
+        int selectedAlternativeIndex;
         final Runnable armBackspace = new Runnable() {
             @Override
             public void run() {
@@ -1831,8 +2111,44 @@ public final class IosKeyboardView extends View {
                 if (keyPopupEnabled) {
                     applyPopupCommand(popupController.onMoveOut());
                 }
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                if (feedback != null) {
+                    feedback.onLongPress(IosKeyboardView.this);
+                }
                 invalidate();
+            }
+        };
+        final Runnable armAlternatives = new Runnable() {
+            @Override
+            public void run() {
+                if (consumed || leftDownKey || pointers.size() != 1
+                        || downKey == null || popupView == null
+                        || pendingAlternatives == null || pendingAlternatives.isEmpty()) {
+                    return;
+                }
+                alternativesActive = true;
+                consumed = true;
+                selectedAlternativeIndex = 0;
+                if (feedback != null) {
+                    feedback.onLongPress(IosKeyboardView.this);
+                }
+                popupView.showAlternatives(
+                        pendingAlternatives,
+                        0,
+                        downKey.bounds,
+                        keyboardTopInPopupCoords());
+                invalidate();
+            }
+        };
+        final Runnable armSymbolSlide = new Runnable() {
+            @Override
+            public void run() {
+                if (consumed || leftDownKey || pointers.size() != 1
+                        || downKey == null
+                        || (downKey.action != KeyAction.MODE_123
+                        && downKey.action != KeyAction.MODE_SYMBOLS)) {
+                    return;
+                }
+                enterSymbolSlide(Pointer.this);
             }
         };
 
@@ -1847,6 +2163,21 @@ public final class IosKeyboardView extends View {
 
         void cancelSpaceTrackpad() {
             handler.removeCallbacks(armSpaceTrackpad);
+        }
+
+        void cancelAlternatives() {
+            handler.removeCallbacks(armAlternatives);
+        }
+
+        void cancelSymbolSlide() {
+            handler.removeCallbacks(armSymbolSlide);
+        }
+
+        void cancelAllTimers() {
+            cancelBackspace();
+            cancelSpaceTrackpad();
+            cancelAlternatives();
+            cancelSymbolSlide();
         }
     }
 
@@ -1875,11 +2206,14 @@ public final class IosKeyboardView extends View {
         } else {
             referenceHeight = 662f;
         }
-        int scaled = Math.max(dp(196), (int) (width * referenceHeight / 1320f + 0.5f));
+        float presetScale = (preferences != null && mode != KeyboardMode.EMOJI)
+                ? preferences.heightPreset().scale
+                : 1.0f;
+        int scaled = Math.max(dp(186), (int) (width * referenceHeight / 1320f * presetScale + 0.5f));
         int screenHeight = getResources().getDisplayMetrics().heightPixels;
         int maxAllowed = mode == KeyboardMode.EMOJI
                 ? Math.min(dp(340), Math.max(dp(210), (int) (screenHeight * 0.50f)))
-                : Math.min(dp(268), Math.max(dp(168), (int) (screenHeight * 0.42f)));
+                : Math.min(dp(292), Math.max(dp(168), (int) (screenHeight * 0.45f)));
         return Math.min(scaled, maxAllowed);
     }
 }

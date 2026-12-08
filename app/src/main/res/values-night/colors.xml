@@ -3,4 +3,6 @@
     <color name="onboarding_text">#F2F2F7</color>
     <color name="onboarding_subtle">#AEAEB2</color>
     <color name="onboarding_button">#0A84FF</color>
+    <color name="onboarding_surface">#2C2C2E</color>
+    <color name="onboarding_divider">#3A3A3C</color>
 </resources>

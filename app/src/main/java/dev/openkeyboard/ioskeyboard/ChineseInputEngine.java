@@ -3,6 +3,10 @@ package dev.openkeyboard.ioskeyboard;
 import java.util.List;
 
 interface ChineseInputEngine {
+    interface UpdateListener {
+        void onEngineSnapshotUpdated();
+    }
+
     final class SelectionResult {
         static final SelectionResult EMPTY = new SelectionResult("", false);
 
@@ -13,6 +17,9 @@ interface ChineseInputEngine {
             this.committedText = committedText == null ? "" : committedText;
             this.hasRemainingComposition = hasRemainingComposition;
         }
+    }
+
+    default void setUpdateListener(UpdateListener listener) {
     }
 
     default boolean isReady() {
@@ -38,6 +45,21 @@ interface ChineseInputEngine {
     void appendNineKeyDigit(String digit);
 
     void appendSeparator();
+
+    default void replaceNineKeyTokens(String tokens) {
+        reset();
+        if (tokens == null) {
+            return;
+        }
+        for (int i = 0; i < tokens.length(); i++) {
+            char c = tokens.charAt(i);
+            if (c >= '2' && c <= '9') {
+                appendNineKeyDigit(String.valueOf(c));
+            } else if (c == '\'') {
+                appendSeparator();
+            }
+        }
+    }
 
     String consumePendingCommit();
 

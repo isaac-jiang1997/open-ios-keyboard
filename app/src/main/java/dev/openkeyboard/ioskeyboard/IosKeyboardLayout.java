@@ -33,7 +33,8 @@ final class IosKeyboardLayout {
             InputLanguage language,
             ChineseKeyboardLayout chineseKeyboardLayout,
             boolean composing,
-            boolean punctuationStrip
+            boolean punctuationStrip,
+            List<String> recentEmojis
     ) {
         if (mode == KeyboardMode.NUMBERS) {
             if (language == InputLanguage.CHINESE && chineseKeyboardLayout == ChineseKeyboardLayout.NINE_KEY) {
@@ -54,7 +55,7 @@ final class IosKeyboardLayout {
             return symbolRows(language);
         }
         if (mode == KeyboardMode.EMOJI) {
-            return emojiRows(language);
+            return emojiRows(language, recentEmojis);
         }
         if (language == InputLanguage.CHINESE && chineseKeyboardLayout == ChineseKeyboardLayout.NINE_KEY) {
             if (punctuationStrip) {
@@ -63,6 +64,18 @@ final class IosKeyboardLayout {
             return nineKeyRows(composing);
         }
         return letterRows(shifted || capsLocked, language);
+    }
+
+    static List<List<KeyboardKey>> rows(
+            KeyboardMode mode,
+            boolean shifted,
+            boolean capsLocked,
+            InputLanguage language,
+            ChineseKeyboardLayout chineseKeyboardLayout,
+            boolean composing,
+            boolean punctuationStrip
+    ) {
+        return rows(mode, shifted, capsLocked, language, chineseKeyboardLayout, composing, punctuationStrip, null);
     }
 
     private static List<List<KeyboardKey>> letterRows(boolean uppercase, InputLanguage language) {
@@ -246,11 +259,14 @@ final class IosKeyboardLayout {
         return Collections.unmodifiableList(rows);
     }
 
-    private static List<List<KeyboardKey>> emojiRows(InputLanguage language) {
+    private static List<List<KeyboardKey>> emojiRows(InputLanguage language, List<String> recentEmojis) {
         List<List<KeyboardKey>> rows = new ArrayList<>();
-        // Category 0: Frequent (rows 0..1)
-        rows.add(emojiRow("😂", "❤️", "🥹", "👍", "🙏", "😊", "😭", "🔥"));
-        rows.add(emojiRow("👌", "🤔", "😅", "🎉", "👏", "🥰", "😎", "👀"));
+        // Category 0: Frequent (rows 0..1) — real LRU user history backfilled with popular defaults.
+        List<String> recent = (recentEmojis != null && recentEmojis.size() >= 16)
+                ? recentEmojis
+                : EmojiHistoryStore.DEFAULT_RECENT;
+        rows.add(emojiRow(recent.subList(0, 8).toArray(new String[0])));
+        rows.add(emojiRow(recent.subList(8, 16).toArray(new String[0])));
         // Category 1: Smileys & Gestures (rows 2..9)
         rows.add(emojiRow("😀", "😃", "😄", "😁", "😆", "🥹", "😇", "🙂"));
         rows.add(emojiRow("🙃", "😉", "😊", "😋", "😎", "😍", "😘", "🥰"));

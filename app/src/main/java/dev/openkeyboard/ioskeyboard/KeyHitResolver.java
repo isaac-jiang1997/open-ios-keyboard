@@ -16,14 +16,34 @@ final class KeyHitResolver {
         final float right;
         final float bottom;
         final boolean stickyFunction;
+        final int letterIndex;
 
         KeyRef(int id, float left, float top, float right, float bottom, boolean stickyFunction) {
+            this(id, left, top, right, bottom, stickyFunction, -1);
+        }
+
+        KeyRef(
+                int id,
+                float left,
+                float top,
+                float right,
+                float bottom,
+                boolean stickyFunction,
+                int letterIndex
+        ) {
             this.id = id;
             this.left = left;
             this.top = top;
             this.right = right;
             this.bottom = bottom;
             this.stickyFunction = stickyFunction;
+            this.letterIndex = letterIndex;
+        }
+
+        boolean containsInner(float x, float y, float insetRatio) {
+            float dx = (right - left) * insetRatio;
+            float dy = (bottom - top) * insetRatio;
+            return x >= left + dx && x < right - dx && y >= top + dy && y < bottom - dy;
         }
 
         boolean contains(float x, float y) {
@@ -98,6 +118,70 @@ final class KeyHitResolver {
             if (distance < bestDistance - 0.01f
                     || (Math.abs(distance - bestDistance) <= 0.01f && center < bestCenter)) {
                 bestDistance = distance;
+                bestCenter = center;
+                bestId = key.id;
+            }
+        }
+        return bestId;
+    }
+
+    /**
+     * Context-weighted hit resolution for blind-typing accuracy:
+     * <ul>
+     *   <li>Dead-center hits (inner 52% of a key) always win unambiguously.</li>
+     *   <li>Sticky hysteresis always keeps the currently pressed key while inside its zone.</li>
+     *   <li>Borderline edge hits (outer 24% border) and gap hits apply a gentle linguistic
+     *       probability bias ({@code letterBiases[0..25]} scaled by {@code maxBiasPx}) so
+     *       slight thumb drift toward an unlikely neighbor resolves to the intended letter.</li>
+     * </ul>
+     */
+    static int hitWeighted(
+            List<KeyRef> keys,
+            float x,
+            float y,
+            int stickyId,
+            float hysteresisPx,
+            float snapPx,
+            float[] letterBiases,
+            float maxBiasPx
+    ) {
+        if (letterBiases == null || letterBiases.length < 26 || maxBiasPx <= 0f) {
+            return hit(keys, x, y, stickyId, hysteresisPx, snapPx);
+        }
+        if (keys == null || keys.isEmpty()) {
+            return -1;
+        }
+        if (stickyId >= 0) {
+            KeyRef sticky = findById(keys, stickyId);
+            if (sticky != null && sticky.containsInflated(x, y, hysteresisPx)) {
+                return stickyId;
+            }
+        }
+        // Unambiguous inner-core hits never get overridden by language priors.
+        for (int i = keys.size() - 1; i >= 0; i--) {
+            KeyRef key = keys.get(i);
+            if (key.containsInner(x, y, 0.24f)) {
+                return key.id;
+            }
+        }
+        // Borderline edge or gap hit: score candidates by edge distance minus linguistic bias.
+        int bestId = -1;
+        float bestScore = Float.MAX_VALUE;
+        float bestCenter = Float.MAX_VALUE;
+        for (int i = 0; i < keys.size(); i++) {
+            KeyRef key = keys.get(i);
+            float distance = key.distance(x, y);
+            if (distance > snapPx) {
+                continue;
+            }
+            float bias = (key.letterIndex >= 0 && key.letterIndex < 26)
+                    ? letterBiases[key.letterIndex] * maxBiasPx
+                    : 0f;
+            float score = distance - bias;
+            float center = key.centerDistance(x, y);
+            if (score < bestScore - 0.01f
+                    || (Math.abs(score - bestScore) <= 0.01f && center < bestCenter)) {
+                bestScore = score;
                 bestCenter = center;
                 bestId = key.id;
             }

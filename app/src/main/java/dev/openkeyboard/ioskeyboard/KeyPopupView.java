@@ -7,30 +7,26 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.view.View;
 
+import java.util.Collections;
+import java.util.List;
+
 /**
- * Transparent overlay view that renders the iOS-style key preview "bubble" when a
- * {@code CHARACTER} key is pressed.
- *
- * <p>The view sits on top of the keyboard column inside a {@code FrameLayout} and must
- * never consume touch events: the keyboard itself owns the touch stream. To stay
- * touch-transparent, the view is configured with {@code clickable=false},
- * {@code focusable=false}, and a {@code null} background, and it does not override
- * {@code onTouchEvent} or {@code dispatchTouchEvent}.
- *
- * <p>The bubble has the iOS-style "上宽下窄、上圆下方" silhouette: the top corners use
- * {@link IosKeyboardTheme#POPUP_TOP_RADIUS_DP} (larger) and the bottom corners use
- * {@link IosKeyboardTheme#POPUP_BOTTOM_RADIUS_DP} (smaller). It is drawn as a single
- * {@link Path} with eight corner radii, filled with {@link IosKeyboardTheme#KEY_BG},
- * with a soft alpha-based shadow offset slightly downward to match the key shadows
- * rendered by {@code IosKeyboardView}.
+ * Transparent overlay view that renders the iOS-style key preview "bubble" AND the
+ * horizontal long-press variant selector bar above the pressed key.
  */
 public final class KeyPopupView extends View {
 
     /** Whether the bubble should be rendered. When {@code false}, {@link #onDraw} is a no-op. */
     private boolean visible;
 
-    /** Label drawn inside the bubble (e.g. "A", "ABC"). {@code null} when hidden. */
+    /** Label drawn inside the bubble (e.g. "A"). {@code null} when hidden. */
     private String label;
+
+    /** Optional long-press alternatives bar; non-empty switches rendering to variant picker mode. */
+    private List<String> alternatives = Collections.emptyList();
+    private int selectedAlternativeIndex = 0;
+    private float alternativeCellWidthPx = 1f;
+    private float alternativeBarLeftPx = 0f;
 
     /**
      * The pressed key's bounds in the keyboard's local coordinate space, copied
@@ -49,10 +45,12 @@ public final class KeyPopupView extends View {
 
     // Reusable draw resources. Allocated once to keep onDraw allocation-free.
     private final Paint bubblePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint highlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path bubblePath = new Path();
     private final RectF popupRect = new RectF();
+    private final RectF cellRect = new RectF();
     /** [topL_x, topL_y, topR_x, topR_y, botR_x, botR_y, botL_x, botL_y] in px. */
     private final float[] cornerRadii = new float[8];
 
@@ -109,29 +107,69 @@ public final class KeyPopupView extends View {
      */
     public void show(String label, RectF anchorInKeyboard, int keyboardTopInPopupCoords) {
         this.label = label;
+        this.alternatives = Collections.emptyList();
+        this.selectedAlternativeIndex = 0;
         this.anchorInKeyboard.set(anchorInKeyboard);
         this.keyboardTopInPopupCoords = keyboardTopInPopupCoords;
         this.visible = true;
         invalidate();
     }
 
-    /**
-     * Update the bubble while it is already visible. Behaves identically to
-     * {@link #show} but is named separately to make call sites self-documenting
-     * (PRESS vs MOVE_TO transitions).
-     */
     public void update(String label, RectF anchorInKeyboard, int keyboardTopInPopupCoords) {
         this.label = label;
+        this.alternatives = Collections.emptyList();
+        this.selectedAlternativeIndex = 0;
         this.anchorInKeyboard.set(anchorInKeyboard);
         this.keyboardTopInPopupCoords = keyboardTopInPopupCoords;
         this.visible = true;
         invalidate();
+    }
+
+    public void showAlternatives(
+            List<String> options,
+            int selectedIndex,
+            RectF anchorInKeyboard,
+            int keyboardTopInPopupCoords
+    ) {
+        if (options == null || options.isEmpty()) {
+            hide();
+            return;
+        }
+        this.alternatives = options;
+        this.selectedAlternativeIndex = Math.max(0, Math.min(selectedIndex, options.size() - 1));
+        this.label = options.get(this.selectedAlternativeIndex);
+        this.anchorInKeyboard.set(anchorInKeyboard);
+        this.keyboardTopInPopupCoords = keyboardTopInPopupCoords;
+        this.visible = true;
+        invalidate();
+    }
+
+    public int resolveAlternativeIndexForX(float x) {
+        if (alternatives == null || alternatives.isEmpty() || alternativeCellWidthPx <= 0f) {
+            return 0;
+        }
+        int idx = (int) ((x - alternativeBarLeftPx) / alternativeCellWidthPx);
+        return Math.max(0, Math.min(idx, alternatives.size() - 1));
+    }
+
+    public void setSelectedAlternativeIndex(int index) {
+        if (alternatives == null || alternatives.isEmpty()) {
+            return;
+        }
+        int clamped = Math.max(0, Math.min(index, alternatives.size() - 1));
+        if (clamped != selectedAlternativeIndex) {
+            selectedAlternativeIndex = clamped;
+            label = alternatives.get(clamped);
+            invalidate();
+        }
     }
 
     /** Hide the bubble. Idempotent. */
     public void hide() {
         this.visible = false;
         this.label = null;
+        this.alternatives = Collections.emptyList();
+        this.selectedAlternativeIndex = 0;
         invalidate();
     }
 
@@ -143,6 +181,10 @@ public final class KeyPopupView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         if (!visible || label == null) {
+            return;
+        }
+        if (alternatives != null && !alternatives.isEmpty()) {
+            drawAlternativesBar(canvas);
             return;
         }
 
@@ -236,5 +278,86 @@ public final class KeyPopupView extends View {
         final float textCenterY = popupRect.top + popupRect.height() * 0.40f;
         final float baseline = textCenterY - (fm.ascent + fm.descent) / 2f;
         canvas.drawText(label, popupRect.centerX(), baseline, textPaint);
+    }
+
+    private void drawAlternativesBar(Canvas canvas) {
+        final float density = getResources().getDisplayMetrics().density;
+        final int count = alternatives.size();
+        final float anchorTop = anchorInKeyboard.top + keyboardTopInPopupCoords;
+        final float anchorCenterX = anchorInKeyboard.centerX();
+        final float anchorHeight = Math.max(36f * density, anchorInKeyboard.height());
+
+        final float padX = 5f * density;
+        final float padY = 5f * density;
+        final float minCellWidth = 38f * density;
+        final float barHeight = anchorHeight * 1.18f;
+        final float edgeInset = 4f * density;
+        final int viewWidth = getWidth();
+
+        float cellWidth = Math.max(minCellWidth, anchorInKeyboard.width() * 1.02f);
+        float maxBarWidth = viewWidth > 0 ? Math.max(minCellWidth * count, viewWidth - edgeInset * 2f) : cellWidth * count + padX * 2f;
+        if (cellWidth * count + padX * 2f > maxBarWidth) {
+            cellWidth = Math.max(28f * density, (maxBarWidth - padX * 2f) / count);
+        }
+        float barWidth = cellWidth * count + padX * 2f;
+
+        float left = anchorCenterX - barWidth * 0.5f;
+        float right = left + barWidth;
+        if (viewWidth > 0) {
+            if (left < edgeInset) {
+                left = edgeInset;
+                right = left + barWidth;
+            }
+            if (right > viewWidth - edgeInset) {
+                right = viewWidth - edgeInset;
+                left = Math.max(edgeInset, right - barWidth);
+            }
+        }
+        float bottom = anchorTop - 4f * density;
+        float top = bottom - barHeight;
+        if (top < edgeInset) {
+            top = edgeInset;
+            bottom = top + barHeight;
+        }
+
+        alternativeBarLeftPx = left + padX;
+        alternativeCellWidthPx = cellWidth;
+        popupRect.set(left, top, right, bottom);
+
+        float radius = 12f * density;
+        shadowPaint.setColor(palette.charShadow);
+        canvas.save();
+        canvas.translate(0f, 2f * density);
+        canvas.drawRoundRect(popupRect, radius, radius, shadowPaint);
+        canvas.restore();
+
+        bubblePaint.setColor(palette.popupBg);
+        canvas.drawRoundRect(popupRect, radius, radius, bubblePaint);
+
+        highlightPaint.setStyle(Paint.Style.FILL);
+        highlightPaint.setColor(palette.actionBlue);
+
+        float itemRadius = 8f * density;
+        float baseTextSize = Math.min(22f * density, anchorHeight * 0.50f);
+        for (int i = 0; i < count; i++) {
+            float cellLeft = alternativeBarLeftPx + i * cellWidth;
+            float cellRight = cellLeft + cellWidth;
+            cellRect.set(cellLeft + 1f * density, top + padY, cellRight - 1f * density, bottom - padY);
+            boolean selected = i == selectedAlternativeIndex;
+            if (selected) {
+                canvas.drawRoundRect(cellRect, itemRadius, itemRadius, highlightPaint);
+            }
+            String option = alternatives.get(i);
+            textPaint.setColor(selected ? android.graphics.Color.WHITE : palette.textPrimary);
+            textPaint.setTextSize(baseTextSize);
+            float measured = textPaint.measureText(option);
+            float maxTextW = Math.max(12f * density, cellRect.width() - 6f * density);
+            if (measured > maxTextW && measured > 0f) {
+                textPaint.setTextSize(Math.max(11f * density, baseTextSize * (maxTextW / measured)));
+            }
+            Paint.FontMetrics fm = textPaint.getFontMetrics();
+            float baseline = cellRect.centerY() - (fm.ascent + fm.descent) / 2f;
+            canvas.drawText(option, cellRect.centerX(), baseline, textPaint);
+        }
     }
 }

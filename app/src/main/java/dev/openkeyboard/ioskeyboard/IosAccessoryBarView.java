@@ -7,7 +7,6 @@ import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 
@@ -22,6 +21,7 @@ public final class IosAccessoryBarView extends View {
 
     private static final long GLOBE_LONG_PRESS_MS = 420;
 
+    private final KeyboardFeedback feedback;
     private final Drawable globeIcon;
     private final Rect iconBounds = new Rect();
     private final RectF globeBounds = new RectF();
@@ -30,17 +30,19 @@ public final class IosAccessoryBarView extends View {
     private Listener listener;
     private boolean pointerDownInGlobe;
     private boolean longPressFired;
-    private final Runnable longPress = () -> {
-        if (!pointerDownInGlobe || listener == null) {
-            return;
-        }
-        longPressFired = true;
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-        listener.onGlobeLongPress();
-    };
+    private final Runnable longPress;
 
     public IosAccessoryBarView(Context context) {
         super(context);
+        feedback = new KeyboardFeedback(context);
+        longPress = () -> {
+            if (!pointerDownInGlobe || listener == null) {
+                return;
+            }
+            longPressFired = true;
+            feedback.onLongPress(this);
+            listener.onGlobeLongPress();
+        };
         setWillNotDraw(false);
         setFocusable(false);
         setFocusableInTouchMode(false);
@@ -109,7 +111,7 @@ public final class IosAccessoryBarView extends View {
             case MotionEvent.ACTION_UP:
                 handler.removeCallbacks(longPress);
                 if (pointerDownInGlobe && !longPressFired && listener != null && globeBounds.contains(x, y)) {
-                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    feedback.onCandidateTap(this);
                     listener.onGlobe();
                 }
                 pointerDownInGlobe = false;

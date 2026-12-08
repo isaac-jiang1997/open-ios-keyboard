@@ -1,8 +1,10 @@
 package dev.openkeyboard.ioskeyboard;
 
 import android.content.Context;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.view.Gravity;
-import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -22,8 +24,11 @@ public final class CandidateStripView extends LinearLayout {
         void onPinyinCandidate(String text);
 
         void onExpandCandidates();
+
+        void onEnglishSuggestion(String text, boolean isRawWord);
     }
 
+    private final KeyboardFeedback feedback;
     private final HorizontalScrollView pinyinScroll;
     private final LinearLayout pinyinRow;
     private final View rowDivider;
@@ -32,16 +37,29 @@ public final class CandidateStripView extends LinearLayout {
     private final LinearLayout candidateRow;
     private final TextView expandButton;
     private final View divider;
+
+    private final LinearLayout englishRow;
+    private final TextView[] englishSlots = new TextView[3];
+    private final View[] englishDividers = new View[2];
+    private final GradientDrawable englishPrimaryHighlight;
+
+    private final LinearLayout undoRow;
+    private final TextView undoChip;
+    private final GradientDrawable undoChipBg;
+    private Runnable undoAction;
+
     private final List<TextView> pinyinViewPool = new ArrayList<>();
     private final List<TextView> candidateViewPool = new ArrayList<>();
     private IosKeyboardTheme.Palette palette = IosKeyboardTheme.Palette.LIGHT;
     private Listener listener;
     private boolean reserveSpaceWhenEmpty;
     private boolean expanded;
+    private boolean englishPrimaryHighlighted;
 
     public CandidateStripView(Context context) {
         super(context);
         setOrientation(VERTICAL);
+        feedback = new KeyboardFeedback(context);
 
         pinyinScroll = new HorizontalScrollView(context);
         pinyinScroll.setHorizontalScrollBarEnabled(false);
@@ -93,7 +111,7 @@ public final class CandidateStripView extends LinearLayout {
         expandButton.setIncludeFontPadding(false);
         expandButton.setOnClickListener(v -> {
             if (listener != null) {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                feedback.onCandidateTap(v);
                 listener.onExpandCandidates();
             }
         });
@@ -104,6 +122,84 @@ public final class CandidateStripView extends LinearLayout {
         addView(bottomRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(35)));
+
+        // English 3-slot iOS prediction bar.
+        englishPrimaryHighlight = new GradientDrawable();
+        englishPrimaryHighlight.setCornerRadius(dp(8));
+
+        englishRow = new LinearLayout(context);
+        englishRow.setOrientation(HORIZONTAL);
+        englishRow.setGravity(Gravity.CENTER_VERTICAL);
+        englishRow.setPadding(dp(6), dp(9), dp(6), dp(9));
+        englishRow.setVisibility(View.GONE);
+        for (int i = 0; i < 3; i++) {
+            final int slotIndex = i;
+            TextView slot = new TextView(context);
+            slot.setSingleLine(true);
+            slot.setEllipsize(TextUtils.TruncateAt.END);
+            slot.setGravity(Gravity.CENTER);
+            slot.setTextSize(16.5f);
+            slot.setIncludeFontPadding(false);
+            slot.setPadding(dp(8), 0, dp(8), 0);
+            slot.setOnClickListener(v -> {
+                Object tag = v.getTag();
+                if (listener != null && tag instanceof String) {
+                    String value = (String) tag;
+                    if (!value.isEmpty()) {
+                        feedback.onCandidateTap(v);
+                        listener.onEnglishSuggestion(value, slotIndex == 0);
+                    }
+                }
+            });
+            englishSlots[i] = slot;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    1f);
+            lp.setMargins(dp(4), 0, dp(4), 0);
+            englishRow.addView(slot, lp);
+            if (i < 2) {
+                View sep = new View(context);
+                englishDividers[i] = sep;
+                englishRow.addView(sep, new LinearLayout.LayoutParams(dp(1), dp(22)));
+            }
+        }
+        addView(englishRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
+
+        // Lightweight single-chip Undo banner after Backspace swipe-delete.
+        undoChipBg = new GradientDrawable();
+        undoChipBg.setCornerRadius(dp(9));
+
+        undoRow = new LinearLayout(context);
+        undoRow.setOrientation(HORIZONTAL);
+        undoRow.setGravity(Gravity.CENTER);
+        undoRow.setPadding(dp(12), dp(10), dp(12), dp(10));
+        undoRow.setVisibility(View.GONE);
+
+        undoChip = new TextView(context);
+        undoChip.setSingleLine(true);
+        undoChip.setEllipsize(TextUtils.TruncateAt.END);
+        undoChip.setGravity(Gravity.CENTER);
+        undoChip.setTextSize(15f);
+        undoChip.setTypeface(Typeface.DEFAULT_BOLD);
+        undoChip.setIncludeFontPadding(false);
+        undoChip.setPadding(dp(16), dp(6), dp(16), dp(6));
+        undoChip.setBackground(undoChipBg);
+        undoChip.setOnClickListener(v -> {
+            Runnable action = undoAction;
+            if (action != null) {
+                feedback.onCandidateTap(v);
+                action.run();
+            }
+        });
+        undoRow.addView(undoChip, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
+        addView(undoRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
 
         applyPalette(IosKeyboardTheme.Palette.of(context));
         setCandidateRows(Collections.emptyList(), Collections.emptyList(), false);
@@ -118,6 +214,22 @@ public final class CandidateStripView extends LinearLayout {
         candidateScroll.setBackgroundColor(this.palette.keyboardBg);
         divider.setBackgroundColor(this.palette.dividerStrong);
         expandButton.setTextColor(this.palette.textSecondary);
+        englishRow.setBackgroundColor(this.palette.keyboardBg);
+        englishPrimaryHighlight.setColor(this.palette.keyBg);
+        undoRow.setBackgroundColor(this.palette.keyboardBg);
+        undoChipBg.setColor(this.palette.keyBg);
+        undoChip.setTextColor(this.palette.textPrimary);
+        for (View sep : englishDividers) {
+            sep.setBackgroundColor(this.palette.dividerStrong);
+        }
+        for (int i = 0; i < englishSlots.length; i++) {
+            englishSlots[i].setTextColor(i == 0
+                    ? this.palette.textSecondary
+                    : this.palette.textPrimary);
+        }
+        if (englishPrimaryHighlighted) {
+            englishSlots[1].setBackground(englishPrimaryHighlight);
+        }
         for (TextView view : pinyinViewPool) {
             view.setTextColor(this.palette.textPrimary);
         }
@@ -139,6 +251,70 @@ public final class CandidateStripView extends LinearLayout {
         expandButton.setText(expanded ? "⌃" : "⌄");
     }
 
+    void setUndoDeleteAction(String label, Runnable onUndo) {
+        if (label == null || label.isEmpty() || onUndo == null) {
+            undoAction = null;
+            undoRow.setVisibility(View.GONE);
+            return;
+        }
+        undoAction = onUndo;
+        setVisibility(View.VISIBLE);
+        pinyinScroll.setVisibility(View.GONE);
+        rowDivider.setVisibility(View.GONE);
+        bottomRow.setVisibility(View.GONE);
+        englishRow.setVisibility(View.GONE);
+        undoChip.setText(label);
+        undoRow.setVisibility(View.VISIBLE);
+        setExpanded(false);
+    }
+
+    void setEnglishPredictions(String rawWord, List<String> suggestions, boolean autoCorrectPrimary) {
+        undoAction = null;
+        undoRow.setVisibility(View.GONE);
+        boolean hasRaw = rawWord != null && !rawWord.isEmpty();
+        boolean hasSuggestions = suggestions != null && !suggestions.isEmpty();
+        if (!hasRaw && !hasSuggestions) {
+            englishRow.setVisibility(View.GONE);
+            englishPrimaryHighlighted = false;
+            setCandidateRows(Collections.emptyList(), Collections.emptyList(), false);
+            return;
+        }
+
+        setVisibility(View.VISIBLE);
+        pinyinScroll.setVisibility(View.GONE);
+        rowDivider.setVisibility(View.GONE);
+        bottomRow.setVisibility(View.GONE);
+        englishRow.setVisibility(View.VISIBLE);
+        setExpanded(false);
+
+        String leftTag = hasRaw ? rawWord : "";
+        String leftLabel = hasRaw ? "\u201C" + rawWord + "\u201D" : "";
+        String center = hasSuggestions ? suggestions.get(0) : "";
+        String right = hasSuggestions && suggestions.size() > 1 ? suggestions.get(1) : "";
+
+        bindEnglishSlot(0, leftLabel, leftTag, false);
+        bindEnglishSlot(1, center, center, autoCorrectPrimary && !center.isEmpty());
+        bindEnglishSlot(2, right, right, false);
+    }
+
+    private void bindEnglishSlot(int index, String label, String commitValue, boolean highlight) {
+        TextView slot = englishSlots[index];
+        slot.setTag(commitValue == null ? "" : commitValue);
+        String safeLabel = label == null ? "" : label;
+        if (!safeLabel.contentEquals(slot.getText())) {
+            slot.setText(safeLabel);
+        }
+        slot.setEnabled(!safeLabel.isEmpty());
+        if (index == 1) {
+            englishPrimaryHighlighted = highlight;
+            slot.setBackground(highlight ? englishPrimaryHighlight : null);
+            slot.setTypeface(highlight ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        } else {
+            slot.setBackground(null);
+            slot.setTypeface(Typeface.DEFAULT);
+        }
+    }
+
     void setCandidates(List<String> candidates, String composing) {
         if (composing != null && !composing.isEmpty()) {
             setCandidateRows(Collections.singletonList(composing), candidates, true);
@@ -148,6 +324,11 @@ public final class CandidateStripView extends LinearLayout {
     }
 
     void setCandidateRows(List<String> pinyinCandidates, List<String> chineseCandidates, boolean composing) {
+        undoAction = null;
+        undoRow.setVisibility(View.GONE);
+        englishRow.setVisibility(View.GONE);
+        englishPrimaryHighlighted = false;
+
         boolean hasPinyin = pinyinCandidates != null && !pinyinCandidates.isEmpty();
         boolean hasChinese = chineseCandidates != null && !chineseCandidates.isEmpty();
         if (!hasPinyin && !hasChinese) {
@@ -156,6 +337,7 @@ public final class CandidateStripView extends LinearLayout {
             setVisibility(reserveSpaceWhenEmpty ? View.VISIBLE : View.GONE);
             pinyinScroll.setVisibility(View.GONE);
             rowDivider.setVisibility(View.GONE);
+            bottomRow.setVisibility(View.GONE);
             divider.setVisibility(View.GONE);
             expandButton.setVisibility(View.GONE);
             setExpanded(false);
@@ -165,6 +347,7 @@ public final class CandidateStripView extends LinearLayout {
         }
 
         setVisibility(View.VISIBLE);
+        bottomRow.setVisibility(View.VISIBLE);
         pinyinScroll.setVisibility(composing && hasPinyin ? View.VISIBLE : View.GONE);
         rowDivider.setVisibility(composing && hasPinyin && hasChinese ? View.VISIBLE : View.GONE);
         divider.setVisibility(composing && hasChinese ? View.VISIBLE : View.GONE);
@@ -187,6 +370,11 @@ public final class CandidateStripView extends LinearLayout {
     }
 
     void setPunctuationCandidates(List<String> punctuationCandidates) {
+        undoAction = null;
+        undoRow.setVisibility(View.GONE);
+        englishRow.setVisibility(View.GONE);
+        englishPrimaryHighlighted = false;
+
         boolean hasCandidates = punctuationCandidates != null && !punctuationCandidates.isEmpty();
         if (!hasCandidates) {
             setCandidateRows(Collections.emptyList(), Collections.emptyList(), false);
@@ -194,6 +382,7 @@ public final class CandidateStripView extends LinearLayout {
         }
 
         setVisibility(View.VISIBLE);
+        bottomRow.setVisibility(View.VISIBLE);
         pinyinScroll.setVisibility(View.VISIBLE);
         rowDivider.setVisibility(View.VISIBLE);
         divider.setVisibility(View.VISIBLE);
@@ -227,7 +416,7 @@ public final class CandidateStripView extends LinearLayout {
             view.setOnClickListener(v -> {
                 Object tag = v.getTag();
                 if (listener != null && tag instanceof String) {
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    feedback.onCandidateTap(v);
                     listener.onPinyinCandidate((String) tag);
                 }
             });
@@ -262,7 +451,7 @@ public final class CandidateStripView extends LinearLayout {
             view.setOnClickListener(v -> {
                 Object tag = v.getTag();
                 if (listener != null && tag instanceof String) {
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    feedback.onCandidateTap(v);
                     listener.onCandidate((String) tag);
                 }
             });
